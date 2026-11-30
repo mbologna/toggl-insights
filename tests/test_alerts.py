@@ -655,6 +655,18 @@ class TestWeeklyDigestFormat:
         assert lines[start + 1 : start + 3] == ["• Outdoors: 2.0 h  +100% ↑", "• Tag 9: 0.5 h  new"]
         assert lines[start + 3] == ""
 
+    def test_by_tag_section_skips_ignored_tags(self, monkeypatch):
+        monkeypatch.setenv("TOGGL_IGNORED_TAGS", '["to: *"]')
+        _, archive = _run_entrypoint(
+            monkeypatch,
+            run_weekly_digest,
+            self._TODAY,
+            [{"id": 1, "name": "Fitness"}],
+            {1: self._weekly(7200, 7200)},
+            tags=[{"id": 5, "name": "gym"}, {"id": 6, "name": "to: Via Roma"}],
+        )
+        archive.get_tag_entries.assert_called_once_with({6})
+
     def test_no_by_tag_section_without_tags(self, monkeypatch):
         sent, _ = _run_entrypoint(
             monkeypatch, run_weekly_digest, self._TODAY, [{"id": 1, "name": "Fitness"}], {1: self._weekly(7200, 7200)}

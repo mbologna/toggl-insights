@@ -20,6 +20,7 @@ from toggl_insights.toggl import (
     TogglReportsClient,
     entry_day,
     format_duration,
+    ignored_tag_ids,
     load_ignored_descriptions,
     local_today,
     match_descriptions,
@@ -459,6 +460,34 @@ class TestGetTagEntries:
             5: [{"start": "2026-01-01T10:00:00Z", "duration": 60}, {"start": "2026-01-02T10:00:00Z", "duration": 60}],
             6: [{"start": "2026-01-01T10:00:00Z", "duration": 60}],
             NO_TAG_ID: [{"start": "2026-01-03T10:00:00Z", "duration": 60}],
+        }
+
+
+class TestIgnoredTags:
+    TAGS = [{"id": 1, "name": "gym"}, {"id": 2, "name": "from: Via Roma, Bergamo"}, {"id": 3, "name": "To: 45.1,9.2"}]
+
+    def test_wildcards_and_case(self, monkeypatch):
+        monkeypatch.setenv("TOGGL_IGNORED_TAGS", '["from: *", "to: *"]')
+        assert ignored_tag_ids(self.TAGS) == {2, 3}
+
+    def test_unset_or_invalid(self, monkeypatch):
+        monkeypatch.delenv("TOGGL_IGNORED_TAGS", raising=False)
+        assert ignored_tag_ids(self.TAGS) == set()
+        monkeypatch.setenv("TOGGL_IGNORED_TAGS", '"gym"')
+        assert ignored_tag_ids(self.TAGS) == set()
+
+    def test_entries_left_with_no_tag_are_untagged(self, tmp_path):
+        archive = TogglArchive(str(tmp_path / "toggl.db"))
+        base = {"project_id": 1, "stop": "x", "duration": 60}
+        archive.upsert(
+            [
+                {**base, "id": 1, "start": "2026-01-01T10:00:00Z", "tag_ids": [1, 2]},
+                {**base, "id": 2, "start": "2026-01-02T10:00:00Z", "tag_ids": [2]},
+            ]
+        )
+        assert archive.get_tag_entries(ignored={2}) == {
+            1: [{"start": "2026-01-01T10:00:00Z", "duration": 60}],
+            NO_TAG_ID: [{"start": "2026-01-02T10:00:00Z", "duration": 60}],
         }
 
 

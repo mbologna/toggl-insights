@@ -1,5 +1,6 @@
 """Toggl Reports API client — read-only time entry fetching and aggregation."""
 
+import fnmatch
 import json
 import logging
 import os
@@ -554,18 +555,18 @@ class TogglArchive:
             ).fetchall()
         return [{"start": r["start_iso"], "duration": r["duration_secs"]} for r in rows]
 
-    def get_tag_entries(self) -> dict[int, list[dict]]:
-        """Archived entries ({start, duration}) by tag id, untagged ones under
-        NO_TAG_ID. An entry with several tags is listed under each."""
+    def get_tag_entries(self, ignored: Iterable[int] = ()) -> dict[int, list[dict]]:
+        """Archived entries ({start, duration}) by tag id, leaving out the ignored
+        tags; entries with no other tag go under NO_TAG_ID. An entry with several
+        tags is listed under each."""
+        skip = set(ignored)
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT COALESCE(t.value, ?), e.start_iso, e.duration_secs "
-                "FROM time_entries e LEFT JOIN json_each(e.tag_ids) t ORDER BY e.start_iso",
-                (NO_TAG_ID,),
-            ).fetchall()
-        by_tag: dict[int, list[dict]] = {}
-        for tag_id, start, duration in rows:
-            by_tag.setdefault(tag_id, []).append({"start": start, "duration": duration})
+            rows = conn.execute("SELECT tag_ids, start_iso, duration_secs FROM time_entries ORDER BY start_iso")
+            by_tag: dict[int, list[dict]] = {}
+            for tag_ids, start, duration in rows:
+                entry = {"start": start, "duration": duration}
+                for tag_id in [t for t in json.loads(tag_ids) if t not in skip] or [NO_TAG_ID]:
+                    by_tag.setdefault(tag_id, []).append(entry)
         return by_tag
 
     def get_description_entries(self, description: str) -> list[dict]:
@@ -823,6 +824,20 @@ def number_map_env(name: str) -> dict[str, float]:
             pass
     logger.warning("Invalid %s value, ignoring.", name)
     return {}
+
+
+def ignored_tag_ids(tags: list[dict]) -> set[int]:
+    """Ids of the tags TOGGL_IGNORED_TAGS names: a JSON list of tag names, with
+    shell-style wildcards for whole families ("from: *" for the tags a trip
+    automation creates for each address). Case is ignored."""
+    data = _json_env("TOGGL_IGNORED_TAGS")
+    if data is None:
+        return set()
+    if not isinstance(data, list):
+        logger.warning("Invalid TOGGL_IGNORED_TAGS value, ignoring.")
+        return set()
+    patterns = [str(p).casefold() for p in data]
+    return {t["id"] for t in tags if any(fnmatch.fnmatchcase(t["name"].casefold(), p) for p in patterns)}
 
 
 def load_ignored_descriptions() -> set[str]:

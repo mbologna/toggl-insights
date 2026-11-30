@@ -384,6 +384,18 @@ class TestApiTags:
         ]
         assert data["yearly"] == [{"period": "2026", "6": 1.0, "5": 1.0, "8": 1.0, "0": 1.0}]
 
+    def test_ignored_tags_are_left_out(self, client, monkeypatch):
+        monkeypatch.setenv("TOGGL_IGNORED_TAGS", '["from: *"]')
+        archive = TogglArchive(main._DB_PATH)
+        archive.upsert_catalogs({"tags": [{"id": 5, "name": "gym"}, {"id": 6, "name": "from: Via Roma"}]})
+        base = {"project_id": 1, "stop": "x", "duration": 3600, "start": "2026-04-01T10:00:00Z"}
+        archive.upsert([{**base, "id": 1, "tag_ids": [5, 6]}, {**base, "id": 2, "tag_ids": [6]}])
+
+        data = client.get("/api/tags").json()
+
+        assert data["tags"] == [{"id": 5, "name": "gym"}, {"id": 0, "name": "No tag"}]
+        assert data["daily"] == [{"period": "2026-04-01", "5": 1.0, "0": 1.0}]
+
     def test_empty_archive(self, client):
         assert client.get("/api/tags").json() == {"tags": [], **{g: [] for g in main.GRANULARITIES}}
 
