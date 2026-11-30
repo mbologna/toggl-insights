@@ -12,7 +12,6 @@ import os
 import sys
 import urllib.parse
 from datetime import date, timedelta
-from zoneinfo import ZoneInfo
 
 import apprise
 from dotenv import load_dotenv
@@ -22,7 +21,9 @@ from toggl_insights.toggl import (
     REPORT_ROUTINES,
     TogglArchive,
     TogglReportsClient,
+    entry_day,
     format_duration,
+    local_today,
     number_map_env,
     parse_iso,
     recurring_descriptions,
@@ -35,13 +36,6 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
-_ALERT_TZ = ZoneInfo(os.environ.get("ALERT_TIMEZONE", "UTC"))
-
-
-def _entry_local_date(start_str: str) -> date:
-    """Return the local date of a time entry start timestamp (respects ALERT_TIMEZONE)."""
-    return parse_iso(start_str).astimezone(_ALERT_TZ).date()
-
 
 def _hours_for_week(entries: list[dict], iso_year: int, iso_week: int) -> float:
     """Sum hours for entries that fall within the given ISO week."""
@@ -49,7 +43,7 @@ def _hours_for_week(entries: list[dict], iso_year: int, iso_week: int) -> float:
     week_end = week_start + timedelta(days=7)
     total = 0.0
     for entry in entries:
-        entry_date = _entry_local_date(entry["start"])
+        entry_date = entry_day(entry)
         duration = max(entry.get("duration", 0), 0)
         if week_start <= entry_date < week_end:
             total += duration / 3600.0
@@ -83,7 +77,7 @@ def _hours_for_month(entries: list[dict], year: int, month: int) -> float:
     month_end = date(*_shift_month(year, month, 1), 1)
     total = 0.0
     for entry in entries:
-        entry_date = _entry_local_date(entry["start"])
+        entry_date = entry_day(entry)
         duration = max(entry.get("duration", 0), 0)
         if month_start <= entry_date < month_end:
             total += duration / 3600.0
@@ -264,7 +258,7 @@ def _shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
 
 def _sessions_in(entries: list[dict], start: date, end: date) -> list[dict]:
     """Entries whose local start date falls in [start, end)."""
-    return [e for e in entries if start <= _entry_local_date(e["start"]) < end]
+    return [e for e in entries if start <= entry_day(e) < end]
 
 
 def _per_week(count: int, start: date, end: date) -> float:
@@ -332,7 +326,7 @@ def run_weekly_digest() -> None:
     over_threshold = float(os.environ.get("OVER_TARGET_THRESHOLD", "0.5"))
 
     client, archive = _get_client_and_archive()
-    today = date.today()
+    today = local_today()
 
     projects = _projects_or_alert(client, archive, apprise_url)
     if not projects:
@@ -424,7 +418,7 @@ def run_monthly_report() -> None:
     threshold = float(os.environ.get("TREND_ALERT_THRESHOLD", "0.25"))
 
     client, archive = _get_client_and_archive()
-    today = date.today()
+    today = local_today()
 
     projects = _projects_or_alert(client, archive, apprise_url)
     if not projects:
@@ -495,7 +489,7 @@ def run_session_gap_alerts() -> None:
     cooldown_days = int(os.environ.get("ALERT_COOLDOWN_DAYS", "5"))
 
     _, archive = _get_client_and_archive()
-    today = date.today()
+    today = local_today()
     window_weeks = CURRENT_ROUTINE[0][0]
     window_start = today - timedelta(weeks=window_weeks)
     recurring = _recurring_entries(archive, today, CURRENT_ROUTINE, since=window_start)
@@ -507,7 +501,7 @@ def run_session_gap_alerts() -> None:
     alerted_types: list[str] = []
     lapsed_since: list[date] = []
     for description, entries in recurring.items():
-        active_days = {_entry_local_date(e["start"]) for e in entries}
+        active_days = {entry_day(e) for e in entries}
         last_date = max(active_days)
         interval = window_weeks * 7 / len(active_days)
         gap_threshold = max(_MIN_GAP_DAYS, round(2 * interval))
@@ -535,7 +529,7 @@ def run_session_gap_alerts() -> None:
     # than every routine lapsing at once — say that instead of listing them.
     newest_entry = archive.get_last_entry_time()
     if newest_entry:
-        newest_date = _entry_local_date(newest_entry)
+        newest_date = parse_iso(newest_entry).date()
         if newest_date <= max(lapsed_since):
             alert_lines = [
                 f"⚠ Nothing tracked at all since {_day_month(newest_date)} "

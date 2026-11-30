@@ -7,7 +7,6 @@ import time
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal
-from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
@@ -18,6 +17,9 @@ from toggl_insights.toggl import (
     TogglArchive,
     TogglReportsClient,
     date_range_for_granularity,
+    entry_day,
+    local_today,
+    local_tz,
     match_descriptions,
     number_map_env,
     recurring_descriptions,
@@ -167,7 +169,7 @@ def _check_history_if_due(now: datetime | None = None) -> None:
     """
     global _history_check_running
     archive = TogglArchive(_DB_PATH)
-    tz = ZoneInfo(os.environ.get("ALERT_TIMEZONE") or "Europe/Rome")
+    tz = local_tz()
     now = now or datetime.now(tz)
     reached = archive.get_meta(_BACKFILL_FROM_KEY)
     last = archive.get_meta(_HISTORY_CHECKED_KEY)
@@ -375,7 +377,7 @@ def _build_sessions_data(archive: TogglArchive, today: date) -> dict:
     result = []
     for description in recurring_descriptions(recent, today, REPORT_ROUTINES):
         entries = [e for e in archive.get_description_entries(description) if e["duration"] > 0]
-        dated = [(TogglReportsClient._entry_date(e), e) for e in entries]
+        dated = [(entry_day(e), e) for e in entries]
 
         weeks: dict[str, list[dict]] = {}
         for entry_date, entry in dated:
@@ -399,7 +401,7 @@ def _build_sessions_data(archive: TogglArchive, today: date) -> dict:
 
 @app.get("/api/sessions")
 def api_sessions() -> dict:
-    return _cached("sessions", lambda: _build_sessions_data(TogglArchive(_DB_PATH), date.today()))
+    return _cached("sessions", lambda: _build_sessions_data(TogglArchive(_DB_PATH), local_today()))
 
 
 def _build_typical_session(
@@ -418,11 +420,7 @@ def _build_typical_session(
     description.
     """
     since = today - timedelta(weeks=weeks)
-    entries = [
-        e
-        for e in archive.get_described_entries(since=since.isoformat())
-        if since <= TogglReportsClient._entry_date(e) < today
-    ]
+    entries = [e for e in archive.get_described_entries(since=since.isoformat()) if since <= entry_day(e) < today]
     matches = match_descriptions(query, (e["description"] for e in entries))
     if not matches:
         raise HTTPException(status_code=404, detail=f"no entries matching {query!r} in the last {weeks} weeks")
@@ -455,7 +453,7 @@ def api_sessions_typical(
     weeks: Annotated[int, Query(ge=1, le=52)] = 4,
     mode: Literal["sum", "span"] = "sum",
 ) -> dict:
-    return _build_typical_session(TogglArchive(_DB_PATH), description, weeks, date.today(), mode)
+    return _build_typical_session(TogglArchive(_DB_PATH), description, weeks, local_today(), mode)
 
 
 @app.get("/", response_class=FileResponse)

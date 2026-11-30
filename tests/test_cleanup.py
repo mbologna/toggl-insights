@@ -435,7 +435,7 @@ class TestMain:
         db_path = str(tmp_path / "toggl.db")
         monkeypatch.setenv("TOGGL_DB_PATH", db_path)
         TogglArchive(db_path).upsert([*_weekly_yoga(), _row(1, "2026-06-28", 20)])
-        monkeypatch.setattr(cleanup, "date", Mock(today=Mock(return_value=date(2026, 6, 29)), wraps=date))
+        monkeypatch.setattr(cleanup, "local_today", lambda: date(2026, 6, 29))
         with patch.object(cleanup, "TogglWriteClient", side_effect=AssertionError("no writes in report mode")):
             cleanup.main(["--since", "2026-06-01"])
         out = capsys.readouterr().out

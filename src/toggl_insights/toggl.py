@@ -10,6 +10,7 @@ import time
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -189,11 +190,6 @@ class TogglReportsClient:
         return [e for e in entries if e.get("stop")], complete
 
     @staticmethod
-    def _entry_date(entry: dict) -> date:
-        """Return the local date of an entry's start time."""
-        return parse_iso(entry["start"]).date()
-
-    @staticmethod
     def _entry_hours(entry: dict) -> float:
         """Return the duration of an entry in hours (positive)."""
         duration: int = entry.get("duration", 0)
@@ -226,7 +222,7 @@ class TogglReportsClient:
         """
         buckets: dict[str, float] = {}
         for entry in entries:
-            entry_date = self._entry_date(entry)
+            entry_date = entry_day(entry)
             period = self._period_key(entry_date, granularity)
             buckets[period] = buckets.get(period, 0.0) + self._entry_hours(entry)
 
@@ -345,6 +341,22 @@ class TogglWriteClient:
 def parse_iso(value: str) -> datetime:
     """A Toggl timestamp (offset or Z suffix) as an aware datetime."""
     return datetime.fromisoformat(value)
+
+
+def entry_day(entry: dict) -> date:
+    """The day an entry started, in the offset Toggl gave its timestamp (the
+    Toggl profile's timezone), the same day the archive's SQL groups it under."""
+    return parse_iso(entry["start"]).date()
+
+
+def local_tz() -> ZoneInfo:
+    """ALERT_TIMEZONE (default UTC): it decides what today is, and when the
+    night-time history check runs. Entry days come from Toggl (entry_day)."""
+    return ZoneInfo(os.environ.get("ALERT_TIMEZONE") or "UTC")
+
+
+def local_today() -> date:
+    return datetime.now(local_tz()).date()
 
 
 def _toggl_utc(value: datetime) -> str:
@@ -625,7 +637,7 @@ class TogglArchive:
         return sorted(days.values(), key=lambda x: x["date"])
 
     def get_hourofday_totals(self) -> list[dict]:
-        """Return per-(weekday, hour) totals from the archive using local time.
+        """Return per-(weekday, hour) totals from the archive, in each entry's own offset.
 
         Returns a list of dicts sorted by (dow, hour):
             [{"dow": 0, "hour": 8, "hours": 5.2}, ...]
@@ -638,8 +650,8 @@ class TogglArchive:
         buckets: dict[tuple[int, int], float] = {}
         for row in rows:
             try:
-                dt = parse_iso(row["start_iso"]).astimezone()
-            except ValueError, OSError:
+                dt = parse_iso(row["start_iso"])
+            except ValueError:
                 continue
             dow = dt.weekday()  # 0=Mon..6=Sun
             hour = dt.hour
@@ -663,7 +675,7 @@ class TogglArchive:
 
 def date_range_for_granularity(granularity: str, now: date | None = None) -> tuple[str, str]:
     """Return (start_date, end_date) strings for the data window of each granularity."""
-    today = now or date.today()
+    today = now or local_today()
     if granularity == "daily":
         start = today - timedelta(days=90)
     elif granularity == "weekly":
@@ -751,7 +763,7 @@ def recurring_descriptions(
         seen: dict[str, set[tuple[int, int]]] = {}
         for entry in entries:
             description = entry.get("description") or ""
-            entry_date = TogglReportsClient._entry_date(entry)
+            entry_date = entry_day(entry)
             if description and description not in ignored and since < entry_date <= today:
                 seen.setdefault(description, set()).add(entry_date.isocalendar()[:2])
         recurring |= {d for d, w in seen.items() if len(w) >= min_weeks}
@@ -759,7 +771,7 @@ def recurring_descriptions(
     recent_since = today - timedelta(weeks=8)
     recent_counts = dict.fromkeys(recurring, 0)
     for entry in entries:
-        if entry.get("description") in recent_counts and TogglReportsClient._entry_date(entry) > recent_since:
+        if entry.get("description") in recent_counts and entry_day(entry) > recent_since:
             recent_counts[entry["description"]] += 1
     return sorted(recurring, key=lambda d: (-recent_counts[d], d))
 
@@ -791,7 +803,7 @@ def visit_stats(entries: list[dict]) -> dict:
     totals: dict[date, int] = {}
     for entry in entries:
         if entry.get("duration", 0) > 0:
-            day = TogglReportsClient._entry_date(entry)
+            day = entry_day(entry)
             totals[day] = totals.get(day, 0) + entry["duration"]
     return session_stats([{"duration": total} for total in totals.values()])
 
@@ -807,7 +819,7 @@ def visit_span_stats(entries: list[dict]) -> dict:
             continue
         start = parse_iso(entry["start"])
         stop = start + timedelta(seconds=entry["duration"])
-        day = TogglReportsClient._entry_date(entry)
+        day = entry_day(entry)
         first, last = spans.get(day, (start, stop))
         spans[day] = (min(first, start), max(last, stop))
     return session_stats([{"duration": int((last - first).total_seconds())} for first, last in spans.values()])

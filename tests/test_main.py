@@ -35,7 +35,7 @@ class TestCheckHistoryIfDue:
         db_path = str(tmp_path / "toggl.db")
         monkeypatch.setattr(main, "_DB_PATH", db_path)
         monkeypatch.setattr(main, "_TOGGL_HISTORY_START_DATE", "2015-01-01")
-        monkeypatch.delenv("ALERT_TIMEZONE", raising=False)
+        monkeypatch.setenv("ALERT_TIMEZONE", "Europe/Rome")
         archive = TogglArchive(db_path)
         archive.upsert(list(archived))
         fake_client = Mock()

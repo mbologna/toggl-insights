@@ -48,9 +48,10 @@ from toggl_insights.toggl import (
     REPORT_ROUTINES,
     TogglArchive,
     TogglQuotaExhausted,
-    TogglReportsClient,
     TogglWriteClient,
+    entry_day,
     format_duration,
+    local_today,
     match_descriptions,
     parse_iso,
     recurring_descriptions,
@@ -227,7 +228,7 @@ def collect(
     daily: set[str] = set()
     for description in descriptions:
         mine = [e for e in recent if e["description"] == description]
-        dated = [(TogglReportsClient._entry_date(e), e) for e in mine]
+        dated = [(entry_day(e), e) for e in mine]
         window = [e for d, e in dated if median_since < d < today]
         stats = session_stats(window)
         if stats["count"]:
@@ -532,7 +533,7 @@ def main(argv: list[str] | None = None) -> None:
         return TogglWriteClient(os.environ["TOGGL_API_TOKEN"], int(os.environ["TOGGL_WORKSPACE_ID"]), wait_on_quota)
 
     if args.scheduled:
-        run_scheduled(archive, writer(wait_on_quota=False), log, date.today())
+        run_scheduled(archive, writer(wait_on_quota=False), log, local_today())
         return
 
     if args.restore:
@@ -540,7 +541,7 @@ def main(argv: list[str] | None = None) -> None:
         print(f"Restored {count} changes of run {args.restore}.")
         return
 
-    today = date.today()
+    today = local_today()
     thresholds = CleanupThresholds.from_env()
     scan = collect(archive, today, args.since or today - timedelta(days=_SCAN_DAYS), args.description, thresholds)
     if scan.daily:
