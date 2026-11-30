@@ -274,6 +274,11 @@ Recurring:
 Projects with a `TOGGL_WEEKLY_TARGETS` entry get `· target 5.0 h` with ✓ when
 met, or ⚠ when over by more than `OVER_TARGET_THRESHOLD`.
 
+Both reports also get a "By tag:" section, before "Recurring:", when anything
+in the period is tagged. It lists the 8 tags with the most hours, compared with
+the same baseline as the projects. Untagged time is left out. An entry with
+several tags counts toward each of them.
+
 **Monthly report** (`--monthly`, on the 1st) — the last completed month, with
 a 6-month sparkline per project and per recurring activity (its weekly rate):
 

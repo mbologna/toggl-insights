@@ -11,6 +11,7 @@ import requests
 
 from toggl_insights.toggl import (
     NO_PROJECT_ID,
+    NO_TAG_ID,
     RATE_LIMIT_MAX_RETRIES,
     RATE_LIMIT_RETRY_BUFFER_SECONDS,
     RATE_LIMIT_RETRY_DELAY_SECONDS,
@@ -441,6 +442,24 @@ class TestTogglArchiveSchema:
         archive.upsert_catalogs({"projects": [{"id": 1, "name": "A"}], "tags": [{"id": 5, "name": "T"}]})
         entries = [{"project_id": 1, "tag_ids": [5]}, {"project_id": None}, {"project_id": 2, "tag_ids": [5, 6]}]
         assert archive.unknown_catalog_ids(entries) == {("project", 2), ("tag", 6)}
+
+
+class TestGetTagEntries:
+    def test_by_tag_with_untagged_and_double_counting(self, tmp_path):
+        archive = TogglArchive(str(tmp_path / "toggl.db"))
+        base = {"project_id": 1, "stop": "x", "duration": 60}
+        archive.upsert(
+            [
+                {**base, "id": 1, "start": "2026-01-01T10:00:00Z", "tag_ids": [5, 6]},
+                {**base, "id": 2, "start": "2026-01-02T10:00:00Z", "tag_ids": [5]},
+                {**base, "id": 3, "start": "2026-01-03T10:00:00Z"},
+            ]
+        )
+        assert archive.get_tag_entries() == {
+            5: [{"start": "2026-01-01T10:00:00Z", "duration": 60}, {"start": "2026-01-02T10:00:00Z", "duration": 60}],
+            6: [{"start": "2026-01-01T10:00:00Z", "duration": 60}],
+            NO_TAG_ID: [{"start": "2026-01-03T10:00:00Z", "duration": 60}],
+        }
 
 
 class TestGetCatalogs:
