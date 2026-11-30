@@ -98,7 +98,7 @@ def main() -> None:
     from toggl_insights.toggl import TogglReportsClient
 
     TogglReportsClient.get_projects = lambda self: PROJECTS  # type: ignore[method-assign]
-    TogglReportsClient.fetch_raw = lambda self, start_date, end_date: []  # type: ignore[method-assign]
+    TogglReportsClient.fetch_window = lambda self, start_date, end_date: ([], True)  # type: ignore[method-assign]
 
     import uvicorn
 

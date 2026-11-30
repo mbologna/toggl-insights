@@ -1,6 +1,7 @@
 """Unit tests for toggl_insights.toggl's Reports API fetch, pagination, and retry/backoff behavior."""
 
 import sqlite3
+from contextlib import closing
 from datetime import date, timedelta
 from unittest.mock import Mock, patch
 
@@ -16,6 +17,8 @@ from toggl_insights.toggl import (
     format_duration,
     load_ignored_descriptions,
     match_descriptions,
+    number_map_env,
+    parse_iso,
     recurring_descriptions,
     session_stats,
     sparkline,
@@ -287,7 +290,7 @@ class TestTogglArchiveDailyTotals:
         exists."""
         archive = TogglArchive(str(tmp_path / "toggl.db"))
 
-        with sqlite3.connect(archive.db_path) as conn:
+        with closing(sqlite3.connect(archive.db_path)) as conn, conn:
             plan = conn.execute(
                 """
                 EXPLAIN QUERY PLAN
@@ -329,7 +332,7 @@ class TestTogglArchiveDescriptions:
 
     def test_migrates_legacy_db_without_description_column(self, tmp_path):
         db_path = str(tmp_path / "toggl.db")
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute(
                 "CREATE TABLE time_entries (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, "
                 "start_iso TEXT NOT NULL, duration_secs INTEGER NOT NULL)"
@@ -386,7 +389,7 @@ class TestTogglArchiveDescriptions:
     def test_clear_missing_descriptions(self, tmp_path):
         archive = TogglArchive(str(tmp_path / "toggl.db"))
         archive.upsert([{"id": 1, "project_id": 1, "start": "2026-01-01T10:00:00Z", "stop": "x", "duration": 60}])
-        with sqlite3.connect(archive.db_path) as conn:
+        with closing(sqlite3.connect(archive.db_path)) as conn, conn:
             conn.execute("UPDATE time_entries SET description = NULL")
 
         assert archive.clear_missing_descriptions() == 1
@@ -476,6 +479,36 @@ class TestLoadIgnoredDescriptions:
     def test_invalid(self, monkeypatch):
         monkeypatch.setenv("TOGGL_IGNORED_DESCRIPTIONS", "Chores")
         assert load_ignored_descriptions() == set()
+
+
+class TestNumberMapEnv:
+    def test_valid(self, monkeypatch):
+        monkeypatch.setenv("TREND_ALERT_THRESHOLDS", '{"123": 0.15, "456": 1}')
+        assert number_map_env("TREND_ALERT_THRESHOLDS") == {"123": 0.15, "456": 1.0}
+
+    def test_missing(self, monkeypatch):
+        monkeypatch.delenv("TREND_ALERT_THRESHOLDS", raising=False)
+        assert number_map_env("TREND_ALERT_THRESHOLDS") == {}
+
+    def test_not_json(self, monkeypatch):
+        monkeypatch.setenv("TREND_ALERT_THRESHOLDS", "not-json")
+        assert number_map_env("TREND_ALERT_THRESHOLDS") == {}
+
+    def test_not_an_object(self, monkeypatch):
+        monkeypatch.setenv("TREND_ALERT_THRESHOLDS", "[1, 2]")
+        assert number_map_env("TREND_ALERT_THRESHOLDS") == {}
+
+    def test_not_numbers(self, monkeypatch):
+        monkeypatch.setenv("TREND_ALERT_THRESHOLDS", '{"123": "lots"}')
+        assert number_map_env("TREND_ALERT_THRESHOLDS") == {}
+
+
+class TestParseIso:
+    def test_z_suffix_is_utc(self):
+        assert parse_iso("2026-06-22T23:30:00Z").isoformat() == "2026-06-22T23:30:00+00:00"
+
+    def test_keeps_offset(self):
+        assert parse_iso("2026-06-22T08:00:00+02:00").utcoffset() == timedelta(hours=2)
 
 
 def _described(description: str, days: list[str]) -> list[dict]:

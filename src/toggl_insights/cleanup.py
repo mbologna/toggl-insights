@@ -50,9 +50,9 @@ from toggl_insights.toggl import (
     TogglQuotaExhausted,
     TogglReportsClient,
     TogglWriteClient,
-    _parse_iso,
     format_duration,
     match_descriptions,
+    parse_iso,
     recurring_descriptions,
     session_stats,
 )
@@ -146,7 +146,7 @@ class Candidate:
 
 
 def _interval(entry: dict) -> tuple[datetime, datetime]:
-    start = _parse_iso(entry["start"])
+    start = parse_iso(entry["start"])
     return start, start + timedelta(seconds=entry["duration"])
 
 
@@ -169,7 +169,7 @@ def covered_secs(entries: list[dict]) -> int:
 def _by_day(entries: list[dict]) -> dict[str, list[dict]]:
     """Start-ordered entries grouped by local day (start_iso carries the local offset)."""
     days: dict[str, list[dict]] = {}
-    for entry in sorted(entries, key=lambda e: _parse_iso(e["start"])):
+    for entry in sorted(entries, key=lambda e: parse_iso(e["start"])):
         days.setdefault(entry["start"][:10], []).append(entry)
     return days
 
@@ -513,7 +513,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="toggl-cleanup", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--since", type=date.fromisoformat, help="first day to scan (default: 90 days ago)")
+    parser.add_argument("--since", type=date.fromisoformat, help=f"first day to scan (default: {_SCAN_DAYS} days ago)")
     parser.add_argument("--description", help="only matching descriptions (case, emoji and punctuation ignored)")
     parser.add_argument("--apply", action="store_true", help="change Toggl and the archive (default: report only)")
     parser.add_argument("--rule", choices=[STUB, DAILY, LONG], help="only findings of this rule")
@@ -542,7 +542,7 @@ def main(argv: list[str] | None = None) -> None:
 
     today = date.today()
     thresholds = CleanupThresholds.from_env()
-    scan = collect(archive, today, args.since or today - timedelta(days=90), args.description, thresholds)
+    scan = collect(archive, today, args.since or today - timedelta(days=_SCAN_DAYS), args.description, thresholds)
     if scan.daily:
         print(f"Once a day (same-day entries get merged): {', '.join(sorted(scan.daily))}\n")
     candidates = find_spurious(scan, thresholds)

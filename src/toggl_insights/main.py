@@ -1,10 +1,10 @@
 """Toggl Insights — dashboard and trend alert server."""
 
-import json
 import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo
@@ -19,6 +19,7 @@ from toggl_insights.toggl import (
     TogglReportsClient,
     date_range_for_granularity,
     match_descriptions,
+    number_map_env,
     recurring_descriptions,
     row_of,
     session_stats,
@@ -50,11 +51,10 @@ _HISTORY_CHECKED_KEY = "history_checked_at"
 # daytime jobs that share Toggl's hourly quota.
 _HISTORY_CHECK_HOUR = 3
 
-_CACHE_TTL = 3600  # 1 hour
-_api_cache: dict[str, tuple[float, dict]] = {}
-_heatmap_cache: tuple[float, dict] | None = None
-_hours_cache: tuple[float, dict] | None = None
-_sessions_cache: tuple[float, dict] | None = None
+_SYNC_INTERVAL_SECONDS = 3600
+# Built API responses, by endpoint. The archive only changes when the
+# background thread syncs, so they stay valid until it clears them.
+_responses: dict[str, dict] = {}
 _SESSIONS_WEEKLY_HISTORY_WEEKS = 26
 
 # Set by _sync_archive_once() on every successful run; /health uses it to
@@ -66,7 +66,7 @@ _last_sync_completed_at: float | None = None
 # an hour per 402, holding up the hourly sync, which /health must not take for
 # a stuck thread.
 _history_check_running = False
-_STALE_SYNC_AFTER_SECONDS = 3 * _CACHE_TTL
+_STALE_SYNC_AFTER_SECONDS = 3 * _SYNC_INTERVAL_SECONDS
 # Largest share of the synced window's archived entries a single sync may
 # delete as "gone from Toggl" (see _remove_deleted_entries).
 _RECONCILE_MAX_FRACTION = 0.2
@@ -99,6 +99,7 @@ def _sync_archive_once() -> None:
     else:
         archive.upsert(raw)
         logger.warning("Incomplete Toggl fetch: not checking for deleted entries this run")
+    _responses.clear()
     logger.info("Synced %d entries (%s → %s)", len(raw), start_date, end_date)
     _last_sync_completed_at = time.monotonic()
 
@@ -195,11 +196,13 @@ def _check_history_if_due(now: datetime | None = None) -> None:
         _history_check_running = False
     if not complete:
         archive.upsert(raw)
+        _responses.clear()
         archive.record_history_check(complete=False)
         logger.warning("History check incomplete: nothing removed, retrying at the next run")
         return
 
     counts = _apply_window(archive, raw, start_date, end_date)
+    _responses.clear()
     archive.record_history_check(complete=True, **counts)
     if from_start:
         archive.set_meta(_BACKFILL_FROM_KEY, start_date)
@@ -237,7 +240,7 @@ def _background_sync_loop() -> None:
             _check_history_if_due()
         except Exception:
             logger.exception("History check against Toggl failed")
-        time.sleep(_CACHE_TTL)
+        time.sleep(_SYNC_INTERVAL_SECONDS)
 
 
 @app.on_event("startup")
@@ -247,34 +250,6 @@ def _start_background_sync() -> None:
         return
     _sync_thread_started = True
     threading.Thread(target=_background_sync_loop, daemon=True, name="toggl-sync").start()
-
-
-def _load_targets() -> dict:
-    """Parse TOGGL_WEEKLY_TARGETS env var as JSON. Returns empty dict on missing/invalid."""
-    raw = os.environ.get("TOGGL_WEEKLY_TARGETS", "")
-    if not raw:
-        return {}
-    try:
-        targets = json.loads(raw)
-        if isinstance(targets, dict):
-            return {str(k): float(v) for k, v in targets.items()}
-    except json.JSONDecodeError, ValueError, TypeError:
-        logger.warning("Invalid TOGGL_WEEKLY_TARGETS value, ignoring.")
-    return {}
-
-
-def _load_yearly_goals() -> dict:
-    """Parse TOGGL_YEARLY_GOALS env var as JSON. Returns empty dict on missing/invalid."""
-    raw = os.environ.get("TOGGL_YEARLY_GOALS", "")
-    if not raw:
-        return {}
-    try:
-        goals = json.loads(raw)
-        if isinstance(goals, dict):
-            return {str(k): float(v) for k, v in goals.items()}
-    except json.JSONDecodeError, ValueError, TypeError:
-        logger.warning("Invalid TOGGL_YEARLY_GOALS value, ignoring.")
-    return {}
 
 
 def _build_api_data() -> dict:
@@ -303,14 +278,14 @@ def _build_api_data() -> dict:
 
     result: dict = {
         "projects": [{"id": p["id"], "name": p["name"], "color": p.get("color", "")} for p in projects],
-        "targets": _load_targets(),
-        "yearly_goals": _load_yearly_goals(),
+        "targets": number_map_env("TOGGL_WEEKLY_TARGETS"),
+        "yearly_goals": number_map_env("TOGGL_YEARLY_GOALS"),
     }
 
+    entries_by_project = {pid: archive.get_entries(pid) for pid in project_ids}
     for granularity in GRANULARITIES:
         periods: dict[str, dict] = {}
-        for pid in project_ids:
-            entries = archive.get_entries(pid)
+        for pid, entries in entries_by_project.items():
             for item in client.aggregate_by_period(entries, granularity):
                 key = item["period"]
                 if key not in periods:
@@ -328,16 +303,11 @@ def _build_api_data() -> dict:
     return result
 
 
-def _cached_api_data() -> dict:
-    cache_key = "api_data"
-    now = time.monotonic()
-    if cache_key in _api_cache:
-        cached_at, data = _api_cache[cache_key]
-        if now - cached_at < _CACHE_TTL:
-            return data
-    data = _build_api_data()
-    _api_cache[cache_key] = (now, data)
-    return data
+def _cached(key: str, build: Callable[[], dict]) -> dict:
+    """The response for key, built once per sync."""
+    if key not in _responses:
+        _responses[key] = build()
+    return _responses[key]
 
 
 @app.get("/health")
@@ -360,40 +330,27 @@ def health() -> dict:
 
 @app.get("/api/data")
 def api_data() -> dict:
-    return _cached_api_data()
+    return _cached("data", _build_api_data)
 
 
 @app.get("/api/heatmap")
 def api_heatmap() -> dict:
-    global _heatmap_cache
-    now = time.monotonic()
-    if _heatmap_cache is not None:
-        cached_at, data = _heatmap_cache
-        if now - cached_at < _CACHE_TTL:
-            return data
+    return _cached("heatmap", _build_heatmap_data)
+
+
+def _build_heatmap_data() -> dict:
     archive = TogglArchive(_DB_PATH)
     daily_target_raw = os.environ.get("TOGGL_DAILY_TARGET_HOURS", "")
-    data = {
+    return {
         "days": archive.get_daily_totals(),
         "last_entry_iso": archive.get_last_entry_time(),
         "daily_target": float(daily_target_raw) if daily_target_raw else None,
     }
-    _heatmap_cache = (now, data)
-    return data
 
 
 @app.get("/api/hours")
 def api_hours() -> dict:
-    global _hours_cache
-    now = time.monotonic()
-    if _hours_cache is not None:
-        cached_at, data = _hours_cache
-        if now - cached_at < _CACHE_TTL:
-            return data
-    archive = TogglArchive(_DB_PATH)
-    data = {"slots": archive.get_hourofday_totals()}
-    _hours_cache = (now, data)
-    return data
+    return _cached("hours", lambda: {"slots": TogglArchive(_DB_PATH).get_hourofday_totals()})
 
 
 def _build_sessions_data(archive: TogglArchive, today: date) -> dict:
@@ -442,15 +399,7 @@ def _build_sessions_data(archive: TogglArchive, today: date) -> dict:
 
 @app.get("/api/sessions")
 def api_sessions() -> dict:
-    global _sessions_cache
-    now = time.monotonic()
-    if _sessions_cache is not None:
-        cached_at, data = _sessions_cache
-        if now - cached_at < _CACHE_TTL:
-            return data
-    data = _build_sessions_data(TogglArchive(_DB_PATH), date.today())
-    _sessions_cache = (now, data)
-    return data
+    return _cached("sessions", lambda: _build_sessions_data(TogglArchive(_DB_PATH), date.today()))
 
 
 def _build_typical_session(

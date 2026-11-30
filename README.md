@@ -4,7 +4,7 @@
 
 A time-tracking dashboard and alerts for [Toggl Track](https://track.toggl.com),
 built on its Reports API. Toggl's APIs return only recent history on demand, so
-the app keeps its own append-only SQLite archive of every time entry. One
+the app keeps its own SQLite archive of every time entry. One
 FastAPI app serves a single-page dashboard: daily, weekly, monthly and yearly
 charts, year-over-year comparison, a GitHub-style activity heatmap, hour-of-day
 patterns, weekly targets and annual goals. Scheduled entrypoints send weekly and
@@ -17,49 +17,46 @@ monthly reports, and a nudge when a habit lapses, through [Apprise](https://gith
 ## Architecture
 
 ```
-                 ┌─────────────────────────────┐
-                 │   Toggl Reports API (v3)    │
-                 └──────────────┬──────────────┘
-                                │
-                 ┌──────────────▼──────────────┐
-                 │   TogglReportsClient         │  toggl.py
-                 │   (rate-limit aware, chunks  │
-                 │    ranges into ≤366d pages)  │
-                 └──────────────┬──────────────┘
-                                │
-                 ┌──────────────▼──────────────┐
-                 │   TogglArchive (SQLite)      │  one row per time entry,
-                 │   /data/toggl.db             │  grows forever
-                 └──┬───────────────────────┬───┘
-                    │                       │
-   ┌────────────────▼───────────┐   ┌───────▼────────────────────┐
-   │  FastAPI app (main.py)     │   │  Alert entrypoints          │
-   │  - background sync thread  │   │  (alerts.py, run via        │
-   │    (hourly 90-day sync +   │   │   toggl-alerts)             │
-   │    a daily full-history    │   │  - weekly digest            │
-   │    check against Toggl)    │   │  - monthly report           │
-   │  - /api/data, /api/heatmap,│   │  - session-gap nudge        │
-   │    /api/hours, /health     │   │                             │
-   │  - serves the dashboard    │   │                             │
-   └─────────────────────────────┘   └──────────────┬──────────────┘
+                 ┌───────────────────────────────┐
+                 │   Toggl Reports API (v3)      │
+                 └───────────────┬───────────────┘
+                                 │
+                 ┌───────────────▼───────────────┐
+                 │   TogglReportsClient          │  toggl.py
+                 │   (rate-limit aware, chunks   │
+                 │    ranges into ≤366d pages)   │
+                 └───────────────┬───────────────┘
+                                 │
+                 ┌───────────────▼───────────────┐
+                 │   TogglArchive (SQLite)       │  one row per time entry,
+                 │   /data/toggl.db              │  kept in line with Toggl
+                 └───┬───────────────────────┬───┘
+                     │                       │
+   ┌─────────────────▼────────────┐   ┌──────▼───────────────────────┐
+   │  FastAPI app (main.py)       │   │  Alert entrypoints           │
+   │  - background sync thread    │   │  (alerts.py, run via         │
+   │    (hourly 90-day sync +     │   │   toggl-alerts)              │
+   │    a daily full-history      │   │  - weekly digest             │
+   │    check against Toggl)      │   │  - monthly report            │
+   │  - /api/data, /api/heatmap,  │   │  - session-gap nudge         │
+   │    /api/hours, /api/sessions │   └───────────────┬──────────────┘
+   │    and /health               │                   │
+   │  - serves the dashboard      │                   │
+   └──────────────────────────────┘                   │
                                                       │
-                                              ┌───────▼────────┐
-                                              │  Apprise        │
-                                              └─────────────────┘
+                                              ┌───────▼───────┐
+                                              │    Apprise    │
+                                              └───────────────┘
 ```
 
 The dashboard (`main.py`) and the alert entrypoints (`alerts.py`) are
 independent processes sharing the same SQLite archive (same `toggl-insights-data`
 PVC in k8s), but only the dashboard's background thread ever calls the Reports
-API — hourly, plus the daily full-history check (below). The alert
-entrypoints (`_get_client_and_archive()`) deliberately just *read* that already-
-synced archive instead of re-fetching it themselves; they used to each
-independently re-sync the latest 90–120 days on every run, which meant up to 6
-processes (5 alert CronJobs + the dashboard) all drawing from the same
-workspace's hourly Reports API quota. Reading the shared archive means alerts
-are never more than ~1h stale and cost zero extra quota. Toggl's Reports API is
-rate-limited per workspace to an hourly quota on the free plan; the dashboard's
-sync backs off and retries on a 402 using the `X-Toggl-Quota-Resets-In` header.
+API: hourly, plus the daily full-history check (below). The alert entrypoints
+only read the archive, so they are at most an hour behind and spend none of
+the workspace's hourly quota, which is small on the free plan. On a 402 the
+sync waits for the reset that the `X-Toggl-Quota-Resets-In` header announces.
+`toggl-cleanup` is the only part that writes to Toggl (see [Cleanup](#cleanup)).
 
 Projects are discovered dynamically from Toggl (`GET /me/projects`, cached 24h)
 — there's no hardcoded project list to maintain.
@@ -309,7 +306,8 @@ history check runs (on the free tier's quota it can legitimately take hours).
 
 GitHub Actions builds the image and publishes it to
 `ghcr.io/mbologna/toggl-insights` (linux/amd64 and linux/arm64). It runs well
-as a Deployment for the dashboard plus one CronJob per alert entrypoint.
+as a Deployment for the dashboard plus one CronJob per alert entrypoint
+and one for `toggl-cleanup --scheduled`.
 
 ## Why not an existing tool
 

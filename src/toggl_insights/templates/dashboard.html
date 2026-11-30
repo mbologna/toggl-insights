@@ -256,29 +256,8 @@
         <option value="60">Auto: 60m</option>
       </select>
       <button class="refresh-btn" id="refreshBtn" onclick="loadData()">Refresh</button>
-      <button class="refresh-btn" id="settingsBtn" onclick="openSettings()" title="Weekly targets">⚙</button>
     </div>
   </header>
-
-  <!-- Weekly targets settings panel -->
-  <div id="settings-overlay" onclick="if(event.target===this)closeSettings()"
-       style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.65);z-index:200;
-              align-items:center;justify-content:center">
-    <div style="background:#1a1d2b;border:1px solid #2e3350;border-radius:10px;
-                padding:1.5rem;min-width:300px;max-width:420px;width:90%">
-      <h3 style="color:#fff;margin-bottom:0.25rem;font-size:1rem;font-weight:600">Weekly Targets</h3>
-      <p style="font-size:0.78rem;color:#60677f;margin-bottom:1rem">
-        Hours per project per week. Saved locally in the browser.
-        Server-configured values (via env var) take precedence.
-      </p>
-      <div id="settings-targets"></div>
-      <div style="display:flex;gap:0.5rem;margin-top:1.25rem;justify-content:flex-end">
-        <button class="refresh-btn" onclick="closeSettings()">Cancel</button>
-        <button class="refresh-btn" onclick="saveSettings()"
-                style="background:#4A90D9;color:#fff;border-color:#4A90D9">Save</button>
-      </div>
-    </div>
-  </div>
 
   <main>
     <div class="filter-row">
@@ -452,7 +431,6 @@
     let _hidden = {};     // {id: bool}
     let _targets = {};    // {pid_str: float}
     let _rawData = null;
-    let _localTargets = {};   // {pid_str: float} from localStorage
     let _heatmapDays = [];
     let _heatmapMeta = { last_entry_iso: null, daily_target: null };
     let _filterStart = null;  // Date or null
@@ -1659,10 +1637,7 @@
         const hoursData = hoursResp.ok ? await hoursResp.json() : { slots: [] };
         const sessionsData = sessionsResp.ok ? await sessionsResp.json() : { descriptions: [] };
 
-        const serverTargets = data.targets || {};
-        _localTargets = _loadLocalTargets();
-        // Merge: server-configured targets take precedence over local UI settings
-        _targets = { ..._localTargets, ...serverTargets };
+        _targets = data.targets || {};
 
         _hidden = _loadHidden();
         _projects = (data.projects || []).map((p, i) => ({
@@ -1691,62 +1666,6 @@
         btn.disabled = false;
         btn.textContent = 'Refresh';
       }
-    }
-
-    function _loadLocalTargets() {
-      try {
-        const raw = localStorage.getItem('toggl_weekly_targets');
-        if (!raw) return {};
-        const obj = JSON.parse(raw);
-        if (typeof obj === 'object' && obj !== null) return obj;
-      } catch (_) {}
-      return {};
-    }
-
-    function openSettings() {
-      const overlay = document.getElementById('settings-overlay');
-      overlay.style.display = 'flex';
-      const container = document.getElementById('settings-targets');
-      container.innerHTML = _projects.map(p => {
-        const pid = String(p.id);
-        // Show current local value; if server has a value, label it
-        const serverVal = (_rawData && _rawData.targets && _rawData.targets[pid] != null)
-          ? _rawData.targets[pid] : null;
-        const localVal = _localTargets[pid] ?? '';
-        const serverNote = serverVal != null
-          ? `<span style="font-size:0.72rem;color:#60677f;margin-left:0.5rem">server: ${serverVal}h</span>`
-          : '';
-        return `<div style="display:flex;align-items:center;gap:0.75rem;margin-bottom:0.65rem">
-          <span style="display:inline-block;width:10px;height:10px;border-radius:50%;
-                        background:${p.color};flex-shrink:0"></span>
-          <label style="flex:1;font-size:0.88rem;color:#a0a8c0">${p.name}${serverNote}</label>
-          <input type="number" min="0" step="0.5" data-pid="${pid}"
-                 value="${localVal}"
-                 placeholder="h/week"
-                 style="width:72px;background:#0f1117;border:1px solid #2e3350;color:#e0e0e0;
-                        padding:0.35rem 0.5rem;border-radius:6px;font-size:0.85rem;outline:none;
-                        text-align:right">
-        </div>`;
-      }).join('');
-    }
-
-    function closeSettings() {
-      document.getElementById('settings-overlay').style.display = 'none';
-    }
-
-    function saveSettings() {
-      const inputs = document.querySelectorAll('#settings-targets input[data-pid]');
-      const saved = {};
-      inputs.forEach(inp => {
-        const v = parseFloat(inp.value);
-        if (!isNaN(v) && v > 0) saved[inp.dataset.pid] = v;
-      });
-      localStorage.setItem('toggl_weekly_targets', JSON.stringify(saved));
-      _localTargets = saved;
-      const serverTargets = (_rawData && _rawData.targets) || {};
-      _targets = { ..._localTargets, ...serverTargets };
-      closeSettings();
-      if (_rawData) buildOverview(_rawData, _heatmapDays);
     }
 
     loadData();

@@ -20,7 +20,6 @@ from toggl_insights.alerts import (
     _get_client_and_archive,
     _hours_for_month,
     _hours_for_week,
-    _iso_week_start,
     _last_completed_iso_week,
     _rate,
     _rolling_monthly_avg,
@@ -227,26 +226,6 @@ class TestAlertOnEmptyProjects:
 
 
 # ---------------------------------------------------------------------------
-# _iso_week_start
-# ---------------------------------------------------------------------------
-
-
-class TestIsoWeekStart:
-    def test_week1_2024(self):
-        # ISO week 1 of 2024 starts on Monday 2024-01-01
-        assert _iso_week_start(2024, 1) == date(2024, 1, 1)
-
-    def test_week1_2026(self):
-        # ISO week 1 of 2026 starts on Monday 2025-12-29
-        assert _iso_week_start(2026, 1) == date(2025, 12, 29)
-
-    def test_week_26_2025(self):
-        d = _iso_week_start(2025, 26)
-        assert d.weekday() == 0  # Monday
-        assert d.isocalendar()[1] == 26
-
-
-# ---------------------------------------------------------------------------
 # _last_completed_iso_week
 # ---------------------------------------------------------------------------
 
@@ -321,7 +300,7 @@ class TestRollingWeeklyAvg:
         entries = []
         # Weeks 22-27 of 2026; today is Monday W27 → last completed = W26
         for week in range(22, 28):
-            monday = _iso_week_start(2026, week)
+            monday = date.fromisocalendar(2026, week, 1)
             entries.append(_entry(f"{monday}T09:00:00Z", 36000))  # 10h
         today = date(2026, 6, 29)  # Monday W27
         avg = _rolling_weekly_avg(entries, today, weeks=4)
@@ -445,7 +424,6 @@ class TestRunWeeklyDigest:
     ):
         mock_client = MagicMock()
         mock_client.get_projects.return_value = projects
-        mock_client.fetch_raw.return_value = []
 
         mock_archive = MagicMock()
         mock_archive.upsert.return_value = 0
@@ -479,6 +457,7 @@ class TestRunWeeklyDigest:
         ):
             mock_date.today.return_value = self._TODAY
             mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
+            mock_date.fromisocalendar = date.fromisocalendar
             run_weekly_digest()
 
         assert len(sent_calls) == 1
@@ -503,6 +482,7 @@ class TestRunWeeklyDigest:
         ):
             mock_date.today.return_value = self._TODAY
             mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
+            mock_date.fromisocalendar = date.fromisocalendar
             run_weekly_digest()
 
         assert len(sent_calls) == 0
@@ -522,6 +502,7 @@ class TestRunWeeklyDigest:
         ):
             mock_date.today.return_value = self._TODAY
             mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
+            mock_date.fromisocalendar = date.fromisocalendar
             run_weekly_digest()
 
         mock_meta_alert.assert_called_once_with(mock_archive, "http://apprise/notify")
@@ -554,6 +535,7 @@ class TestRunWeeklyDigest:
         ):
             mock_date.today.return_value = self._TODAY
             mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
+            mock_date.fromisocalendar = date.fromisocalendar
             run_weekly_digest()
 
         # Project lines (exclude the total line at the end)
@@ -587,6 +569,7 @@ class TestRunWeeklyDigest:
         ):
             mock_date.today.return_value = self._TODAY
             mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
+            mock_date.fromisocalendar = date.fromisocalendar
             run_weekly_digest()
 
         total_lines = [ln for ln in captured_lines if ln.startswith("Total:")]
@@ -639,6 +622,7 @@ def _run_entrypoint(
     ):
         mock_date.today.return_value = today
         mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
+        mock_date.fromisocalendar = date.fromisocalendar
         fn()
     return sent, mock_archive
 
@@ -863,24 +847,3 @@ class TestEntrypointDispatch:
         )
         assert result.returncode != 0
         assert "usage: toggl-alerts" in result.stderr
-
-
-class TestLoadPerProjectThresholds:
-    def test_valid_json(self, monkeypatch):
-        from toggl_insights.alerts import _load_per_project_thresholds
-
-        monkeypatch.setenv("TREND_ALERT_THRESHOLDS", '{"123": 0.15, "456": 0.3}')
-        result = _load_per_project_thresholds()
-        assert result == {"123": 0.15, "456": 0.3}
-
-    def test_empty_env(self, monkeypatch):
-        from toggl_insights.alerts import _load_per_project_thresholds
-
-        monkeypatch.delenv("TREND_ALERT_THRESHOLDS", raising=False)
-        assert _load_per_project_thresholds() == {}
-
-    def test_invalid_json(self, monkeypatch):
-        from toggl_insights.alerts import _load_per_project_thresholds
-
-        monkeypatch.setenv("TREND_ALERT_THRESHOLDS", "not-json")
-        assert _load_per_project_thresholds() == {}

@@ -7,7 +7,8 @@ import re
 import sqlite3
 import statistics
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, date, datetime, timedelta
 
 import requests
@@ -17,7 +18,6 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://api.track.toggl.com/api/v9"
 REPORTS_BASE_URL = "https://api.track.toggl.com/reports/api/v3"
 DEFAULT_TIMEOUT = (3.05, 10)
-CACHE_TTL = 3600  # 1 hour
 RATE_LIMIT_MAX_RETRIES = 3
 REPORTS_PAGE_SIZE = 1000
 RATE_LIMIT_RETRY_DELAY_SECONDS = 30  # fallback when Toggl doesn't send a reset hint
@@ -50,11 +50,7 @@ class TogglReportsClient:
     def __init__(self, api_token: str, workspace_id: int) -> None:
         self.api_token = api_token
         self.workspace_id = workspace_id
-        self._cache: dict[str, tuple[float, list[dict]]] = {}
         self._projects_cache: tuple[float, list[dict]] | None = None
-
-    def _cache_key(self, project_id: int, start_date: str, end_date: str) -> str:
-        return f"{project_id}:{start_date}:{end_date}"
 
     def _fetch_reports_page(self, start_date: str, end_date: str) -> tuple[list[dict], bool, bool]:
         """First page of the Reports API's detailed search, flattened to this
@@ -185,40 +181,17 @@ class TogglReportsClient:
         self._projects_cache = (now, projects)
         return projects
 
-    def fetch_raw(self, start_date: str, end_date: str) -> list[dict]:
-        """Fetch all completed time entries in the date range (all projects, unfiltered)."""
-        return self.fetch_window(start_date, end_date)[0]
-
     def fetch_window(self, start_date: str, end_date: str) -> tuple[list[dict], bool]:
-        """fetch_raw plus whether every page arrived. Only a complete fetch can
-        tell an entry deleted in Toggl apart from one that just failed to load."""
+        """Every completed time entry in the date range (all projects), and whether
+        every page arrived. Only a complete fetch can tell an entry deleted in
+        Toggl apart from one that just failed to load."""
         entries, complete = self._fetch_entries(start_date, end_date)
         return [e for e in entries if e.get("stop")], complete
-
-    def get_project_hours(self, project_id: int, start_date: str, end_date: str) -> list[dict]:
-        """Return time entries for a project in [start_date, end_date] (YYYY-MM-DD strings).
-
-        Results are cached for 1 hour per (project_id, start_date, end_date) combination.
-        """
-        key = self._cache_key(project_id, start_date, end_date)
-        now = time.monotonic()
-        if key in self._cache:
-            cached_at, cached_entries = self._cache[key]
-            if now - cached_at < CACHE_TTL:
-                return cached_entries
-
-        all_entries, _ = self._fetch_entries(start_date, end_date)
-        filtered = [e for e in all_entries if e.get("project_id") == project_id and e.get("stop")]
-        self._cache[key] = (now, filtered)
-        return filtered
 
     @staticmethod
     def _entry_date(entry: dict) -> date:
         """Return the local date of an entry's start time."""
-        start_str: str = entry["start"]
-        if start_str.endswith("Z"):
-            start_str = start_str[:-1] + "+00:00"
-        return datetime.fromisoformat(start_str).date()
+        return parse_iso(entry["start"]).date()
 
     @staticmethod
     def _entry_hours(entry: dict) -> float:
@@ -245,7 +218,7 @@ class TogglReportsClient:
         """Aggregate entries into period buckets.
 
         Args:
-            entries: List of Toggl time entry dicts (as returned by get_project_hours).
+            entries: Time entry dicts with start and duration (as TogglArchive.get_entries returns them).
             granularity: One of "daily", "weekly", "monthly", "yearly".
 
         Returns:
@@ -341,7 +314,7 @@ class TogglWriteClient:
 
     def update_duration(self, entry_id: int, start: str, duration_secs: int) -> None:
         """Keep the entry's start, set its duration (and the matching stop)."""
-        start_utc = _parse_iso(start).astimezone(UTC)
+        start_utc = parse_iso(start).astimezone(UTC)
         self._request(
             "PUT",
             f"/workspaces/{self.workspace_id}/time_entries/{entry_id}",
@@ -357,7 +330,7 @@ class TogglWriteClient:
         body = {
             "created_with": self.CREATED_WITH,
             "workspace_id": self.workspace_id,
-            "start": _toggl_utc(_parse_iso(original["start"]).astimezone(UTC)),
+            "start": _toggl_utc(parse_iso(original["start"]).astimezone(UTC)),
             "duration": original["duration"],
         }
         for key in ("project_id", "task_id", "description", "billable", "tag_ids"):
@@ -369,8 +342,9 @@ class TogglWriteClient:
         return created
 
 
-def _parse_iso(value: str) -> datetime:
-    return datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+def parse_iso(value: str) -> datetime:
+    """A Toggl timestamp (offset or Z suffix) as an aware datetime."""
+    return datetime.fromisoformat(value)
 
 
 def _toggl_utc(value: datetime) -> str:
@@ -429,13 +403,20 @@ class TogglArchive:
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(self._SCHEMA)
             columns = {row[1] for row in conn.execute("PRAGMA table_info(time_entries)")}
             if "description" not in columns:
                 conn.execute("ALTER TABLE time_entries ADD COLUMN description TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_description ON time_entries (description)")
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """A connection whose block commits (or rolls back) and that is then
+        closed: sqlite3's own context manager only ends the transaction."""
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            yield conn
 
     def upsert(self, raw_entries: list[dict]) -> int:
         """Upsert completed entries (all projects) into the archive.
@@ -455,7 +436,7 @@ class TogglArchive:
         ]
         if not rows:
             return 0
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.executemany(
                 "INSERT OR REPLACE INTO time_entries (id, project_id, start_iso, duration_secs, description) VALUES (?, ?, ?, ?, ?)",
                 rows,
@@ -464,7 +445,7 @@ class TogglArchive:
 
     def get_entries(self, project_id: int) -> list[dict]:
         """Return all archived entries for a project in aggregate-compatible format."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT start_iso, duration_secs FROM time_entries WHERE project_id = ? ORDER BY start_iso",
@@ -474,7 +455,7 @@ class TogglArchive:
 
     def get_description_entries(self, description: str) -> list[dict]:
         """Return all archived entries (any project) whose description matches exactly."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT start_iso, duration_secs FROM time_entries WHERE description = ? ORDER BY start_iso",
@@ -484,7 +465,7 @@ class TogglArchive:
 
     def get_described_entries(self, since: str) -> list[dict]:
         """Archived entries (any project) with a non-empty description, started on/after `since` (ISO date)."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT id, description, start_iso, duration_secs FROM time_entries "
@@ -500,7 +481,7 @@ class TogglArchive:
         """Archived ids that started on local days start_day..end_day (inclusive)
         but are not in present_ids, i.e. no longer in Toggl if present_ids is a
         complete fetch of that range."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id FROM time_entries WHERE substr(start_iso, 1, 10) BETWEEN ? AND ? ORDER BY start_iso",
                 (start_day, end_day),
@@ -509,7 +490,7 @@ class TogglArchive:
 
     def count_entries_between(self, start_day: str, end_day: str) -> int:
         """Number of archived entries that started on local days start_day..end_day (inclusive)."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT COUNT(*) FROM time_entries WHERE substr(start_iso, 1, 10) BETWEEN ? AND ?",
                 (start_day, end_day),
@@ -520,14 +501,14 @@ class TogglArchive:
         """Delete archived entries by Toggl id. Returns the number of rows removed."""
         if not ids:
             return 0
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.executemany("DELETE FROM time_entries WHERE id = ?", [(i,) for i in ids])
         return cursor.rowcount
 
     def rows_by_id(self) -> dict[int, tuple]:
         """Every archived entry as id -> (project_id, start_iso, duration_secs, description),
         the same shape as row_of() gives a fetched entry, to tell what an upsert changes."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             rows = conn.execute("SELECT id, project_id, start_iso, duration_secs, description FROM time_entries")
             return {r[0]: tuple(r[1:]) for r in rows}
 
@@ -535,7 +516,7 @@ class TogglArchive:
         self, complete: bool, added: int = 0, updated: int = 0, removed: int = 0, refused: int = 0
     ) -> None:
         """Log one full-history comparison with Toggl (see main._check_history_if_due)."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO history_checks (checked_at, complete, added, updated, removed, refused) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -543,7 +524,7 @@ class TogglArchive:
             )
 
     def history_checks_since(self, since: datetime) -> list[dict]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 "SELECT * FROM history_checks WHERE checked_at >= ? ORDER BY checked_at",
@@ -552,22 +533,22 @@ class TogglArchive:
         return [dict(r) for r in rows]
 
     def get_meta(self, key: str) -> str | None:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row[0] if row else None
 
     def set_meta(self, key: str, value: str) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, value))
 
     def set_duration(self, entry_id: int, duration_secs: int) -> None:
         """Overwrite one archived entry's duration (after editing it in Toggl)."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute("UPDATE time_entries SET duration_secs = ? WHERE id = ?", (duration_secs, entry_id))
 
     def has_missing_descriptions(self) -> bool:
         """True if any row predates the description column and was never re-fetched."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT 1 FROM time_entries WHERE description IS NULL LIMIT 1").fetchone()
         return row is not None
 
@@ -578,13 +559,13 @@ class TogglArchive:
         (entries deleted upstream after being archived), so they'd otherwise
         re-trigger the full re-backfill on every restart.
         """
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.execute("UPDATE time_entries SET description = '' WHERE description IS NULL")
         return cursor.rowcount
 
     def is_on_cooldown(self, alert_type: str, project_id: int, cooldown_days: int) -> bool:
         """Return True if an alert of this type was sent for this project within cooldown_days."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT last_alerted FROM alert_cooldowns WHERE alert_type=? AND project_id=?",
                 (alert_type, project_id),
@@ -600,7 +581,7 @@ class TogglArchive:
     def mark_alerted(self, alert_type: str, project_ids: list[int]) -> None:
         """Record that alerts were sent for these projects right now."""
         now = datetime.now(tz=UTC).isoformat()
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.executemany(
                 "INSERT OR REPLACE INTO alert_cooldowns (alert_type, project_id, last_alerted) VALUES (?,?,?)",
                 [(alert_type, pid, now) for pid in project_ids],
@@ -608,7 +589,7 @@ class TogglArchive:
 
     def ping(self) -> None:
         """Verify the DB is reachable. Raises sqlite3.OperationalError on failure."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute("SELECT 1")
 
     def get_daily_totals(self) -> list[dict]:
@@ -617,7 +598,7 @@ class TogglArchive:
         Returns a list of dicts sorted by day:
             [{"date": "2026-04-01", "total": 3.5, "by_project": {"123456789": 2.5, ...}}, ...]
         """
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """
@@ -650,19 +631,14 @@ class TogglArchive:
             [{"dow": 0, "hour": 8, "hours": 5.2}, ...]
         where dow=0 is Monday, dow=6 is Sunday.
         """
-        from datetime import datetime
-
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute("SELECT start_iso, duration_secs FROM time_entries ORDER BY start_iso").fetchall()
 
         buckets: dict[tuple[int, int], float] = {}
         for row in rows:
-            start_str = row["start_iso"]
             try:
-                if start_str.endswith("Z"):
-                    start_str = start_str[:-1] + "+00:00"
-                dt = datetime.fromisoformat(start_str).astimezone()
+                dt = parse_iso(row["start_iso"]).astimezone()
             except ValueError, OSError:
                 continue
             dow = dt.weekday()  # 0=Mon..6=Sun
@@ -674,13 +650,13 @@ class TogglArchive:
 
     def get_last_entry_time(self) -> str | None:
         """Return the start_iso of the most recently started entry, or None."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT start_iso FROM time_entries ORDER BY start_iso DESC LIMIT 1").fetchone()
         return row[0] if row else None
 
     def get_earliest_entry_time(self) -> str | None:
         """Return the start_iso of the earliest archived entry, or None."""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT start_iso FROM time_entries ORDER BY start_iso ASC LIMIT 1").fetchone()
         return row[0] if row else None
 
@@ -715,18 +691,41 @@ def match_descriptions(query: str, descriptions: Iterable[str]) -> list[str]:
     return exact or sorted(d for d in candidates if needle in _words(d))
 
 
-def load_ignored_descriptions() -> set[str]:
-    """Parse TOGGL_IGNORED_DESCRIPTIONS env var: a JSON list of descriptions never to treat as recurring."""
-    raw = os.environ.get("TOGGL_IGNORED_DESCRIPTIONS", "")
+def _json_env(name: str) -> object:
+    """The parsed JSON of environment variable `name`: None when it is unset, or
+    (with a warning) not JSON."""
+    raw = os.environ.get(name, "")
     if not raw:
-        return set()
+        return None
     try:
-        data = json.loads(raw)
-        if isinstance(data, list):
-            return {str(d) for d in data}
+        return json.loads(raw)
     except json.JSONDecodeError:
-        pass
-    logger.warning("Invalid TOGGL_IGNORED_DESCRIPTIONS value, ignoring.")
+        logger.warning("Invalid %s value, ignoring.", name)
+        return None
+
+
+def number_map_env(name: str) -> dict[str, float]:
+    """A JSON object env var such as TOGGL_WEEKLY_TARGETS as {key: number};
+    {} when it is unset or invalid."""
+    data = _json_env(name)
+    if data is None:
+        return {}
+    if isinstance(data, dict):
+        try:
+            return {str(k): float(v) for k, v in data.items()}
+        except ValueError, TypeError:
+            pass
+    logger.warning("Invalid %s value, ignoring.", name)
+    return {}
+
+
+def load_ignored_descriptions() -> set[str]:
+    """TOGGL_IGNORED_DESCRIPTIONS: a JSON list of descriptions never to treat as recurring."""
+    data = _json_env("TOGGL_IGNORED_DESCRIPTIONS")
+    if isinstance(data, list):
+        return {str(d) for d in data}
+    if data is not None:
+        logger.warning("Invalid TOGGL_IGNORED_DESCRIPTIONS value, ignoring.")
     return set()
 
 
@@ -806,7 +805,7 @@ def visit_span_stats(entries: list[dict]) -> dict:
     for entry in entries:
         if entry.get("duration", 0) <= 0:
             continue
-        start = datetime.fromisoformat(entry["start"].replace("Z", "+00:00"))
+        start = parse_iso(entry["start"])
         stop = start + timedelta(seconds=entry["duration"])
         day = TogglReportsClient._entry_date(entry)
         first, last = spans.get(day, (start, stop))

@@ -1,6 +1,7 @@
 """Unit tests for toggl_insights.main's archive sync, daily history check and HTTP endpoints."""
 
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
@@ -121,7 +122,7 @@ class TestCheckHistoryIfDue:
         )
         archive.set_meta(main._BACKFILL_FROM_KEY, "2015-01-01")
         archive.set_meta(main._HISTORY_CHECKED_KEY, self.NOW.astimezone(main.UTC).isoformat())
-        with sqlite3.connect(main._DB_PATH) as conn:
+        with closing(sqlite3.connect(main._DB_PATH)) as conn, conn:
             conn.execute("UPDATE time_entries SET description = NULL")
 
         main._check_history_if_due(self.NOW)
@@ -132,7 +133,7 @@ class TestCheckHistoryIfDue:
 
     def test_keeps_missing_descriptions_when_fetch_returns_nothing(self, tmp_path, monkeypatch):
         archive, _ = self._setup(tmp_path, monkeypatch, archived=[_entry(1, "2014-06-01T10:00:00Z")])
-        with sqlite3.connect(main._DB_PATH) as conn:
+        with closing(sqlite3.connect(main._DB_PATH)) as conn, conn:
             conn.execute("UPDATE time_entries SET description = NULL")
         main._check_history_if_due(self.NOW)
         assert archive.has_missing_descriptions()
@@ -155,7 +156,7 @@ class TestSyncArchiveOnce:
         monkeypatch.setattr(main, "_get_client", lambda: fake_client)
         with patch.object(main, "date_range_for_granularity", return_value=("2026-07-26", "2026-10-24")):
             main._sync_archive_once()
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             return sorted(r[0] for r in conn.execute("SELECT id FROM time_entries"))
 
     def test_removes_entries_deleted_in_toggl(self, tmp_path, monkeypatch):
@@ -188,16 +189,18 @@ class TestSyncArchiveOnce:
         self._sync(tmp_path, monkeypatch, [], [], complete=False)
         assert main._last_sync_completed_at is not None
 
+    def test_clears_the_cached_responses(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(main, "_responses", {"data": {"stale": True}})
+        self._sync(tmp_path, monkeypatch, [], [])
+        assert main._responses == {}
+
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     """A TestClient wired to an isolated, empty archive with module caches reset."""
     db_path = str(tmp_path / "toggl.db")
     monkeypatch.setattr(main, "_DB_PATH", db_path)
-    monkeypatch.setattr(main, "_api_cache", {})
-    monkeypatch.setattr(main, "_heatmap_cache", None)
-    monkeypatch.setattr(main, "_hours_cache", None)
-    monkeypatch.setattr(main, "_sessions_cache", None)
+    monkeypatch.setattr(main, "_responses", {})
     monkeypatch.setattr(main, "_client", None)
     monkeypatch.setattr(main, "_last_sync_completed_at", None)
     return TestClient(main.app)
@@ -269,6 +272,15 @@ class TestApiData:
 
         daily_row = next(row for row in data["daily"] if row["period"] == "2026-04-01")
         assert daily_row["1"] == 1.0
+
+    def test_cached_until_the_next_sync(self, client, toggl_client):
+        archive = TogglArchive(main._DB_PATH)
+        client.get("/api/data")
+        archive.upsert([{"id": 1, "project_id": 1, "start": "2026-04-01T10:00:00Z", "stop": "x", "duration": 3600}])
+        assert client.get("/api/data").json()["daily"] == []
+
+        main._responses.clear()
+        assert client.get("/api/data").json()["daily"] != []
 
 
 class TestApiHeatmap:
