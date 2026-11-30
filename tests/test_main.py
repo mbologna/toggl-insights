@@ -35,7 +35,7 @@ class TestCheckHistoryIfDue:
         db_path = str(tmp_path / "toggl.db")
         monkeypatch.setattr(main, "_DB_PATH", db_path)
         monkeypatch.setattr(main, "_TOGGL_HISTORY_START_DATE", "2015-01-01")
-        monkeypatch.delenv("ALERT_TIMEZONE", raising=False)
+        monkeypatch.setenv("ALERT_TIMEZONE", "Europe/Rome")
         archive = TogglArchive(db_path)
         archive.upsert(list(archived))
         fake_client = Mock()
@@ -203,6 +203,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "_responses", {})
     monkeypatch.setattr(main, "_client", None)
     monkeypatch.setattr(main, "_last_sync_completed_at", None)
+    monkeypatch.setattr(main, "_sync_started_at", None)
     return TestClient(main.app)
 
 
@@ -232,10 +233,21 @@ class TestHealth:
         resp = client.get("/health")
         assert resp.status_code == 503
 
-    def test_ok_when_sync_has_never_completed(self, client, monkeypatch):
-        # None means "still backfilling" (can legitimately take hours) — never stale.
-        monkeypatch.setattr(main, "_last_sync_completed_at", None)
+    def test_ok_before_the_first_sync_is_due(self, client, monkeypatch):
+        monkeypatch.setattr(main, "_sync_started_at", main.time.monotonic())
         assert client.get("/health").status_code == 200
+
+    def test_503_when_no_sync_ever_succeeded(self, client, monkeypatch):
+        monkeypatch.setattr(main, "_sync_started_at", main.time.monotonic() - main._STALE_SYNC_AFTER_SECONDS - 1)
+        assert client.get("/health").status_code == 503
+
+    def test_startup_starts_the_sync_thread_once(self, monkeypatch):
+        monkeypatch.setattr(main, "_sync_started_at", None)
+        started = []
+        monkeypatch.setattr(main.threading, "Thread", lambda **kw: Mock(start=lambda: started.append(kw["name"])))
+        with TestClient(main.app), TestClient(main.app):
+            pass
+        assert started == ["toggl-sync"]
 
     def test_ok_when_sync_is_recent(self, client, monkeypatch):
         monkeypatch.setattr(main, "_last_sync_completed_at", main.time.monotonic())

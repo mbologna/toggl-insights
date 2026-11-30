@@ -370,34 +370,6 @@ class TestRollingMonthlyAvg:
 
 
 # ---------------------------------------------------------------------------
-# _entry_local_date (timezone boundary)
-# ---------------------------------------------------------------------------
-
-
-class TestEntryLocalDate:
-    # _ALERT_TZ is read from ALERT_TIMEZONE at import time, so patch it directly.
-    @pytest.fixture(autouse=True)
-    def _berlin(self, monkeypatch):
-        from zoneinfo import ZoneInfo
-
-        monkeypatch.setattr("toggl_insights.alerts._ALERT_TZ", ZoneInfo("Europe/Berlin"))
-
-    def test_utc_z_suffix(self):
-        # 23:30 UTC on June 22 = 01:30 June 23 in Europe/Berlin (CEST UTC+2)
-        from toggl_insights.alerts import _entry_local_date
-
-        d = _entry_local_date("2026-06-22T23:30:00Z")
-        assert d.isoformat() == "2026-06-23"
-
-    def test_early_morning_utc(self):
-        # 08:00 UTC = 10:00 Berlin — same date
-        from toggl_insights.alerts import _entry_local_date
-
-        d = _entry_local_date("2026-06-22T08:00:00Z")
-        assert d.isoformat() == "2026-06-22"
-
-
-# ---------------------------------------------------------------------------
 # run_weekly_digest
 # ---------------------------------------------------------------------------
 
@@ -452,12 +424,9 @@ class TestRunWeeklyDigest:
         with (
             patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
             patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
-            patch("toggl_insights.alerts.date") as mock_date,
+            patch("toggl_insights.alerts.local_today", return_value=self._TODAY),
             patch("toggl_insights.alerts._send_alert", side_effect=fake_send),
         ):
-            mock_date.today.return_value = self._TODAY
-            mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
-            mock_date.fromisocalendar = date.fromisocalendar
             run_weekly_digest()
 
         assert len(sent_calls) == 1
@@ -477,12 +446,9 @@ class TestRunWeeklyDigest:
         with (
             patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
             patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
-            patch("toggl_insights.alerts.date") as mock_date,
+            patch("toggl_insights.alerts.local_today", return_value=self._TODAY),
             patch("toggl_insights.alerts._send_alert", side_effect=lambda *a, **kw: sent_calls.append(a)),
         ):
-            mock_date.today.return_value = self._TODAY
-            mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
-            mock_date.fromisocalendar = date.fromisocalendar
             run_weekly_digest()
 
         assert len(sent_calls) == 0
@@ -497,12 +463,9 @@ class TestRunWeeklyDigest:
         with (
             patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
             patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
-            patch("toggl_insights.alerts.date") as mock_date,
+            patch("toggl_insights.alerts.local_today", return_value=self._TODAY),
             patch("toggl_insights.alerts._alert_on_empty_projects") as mock_meta_alert,
         ):
-            mock_date.today.return_value = self._TODAY
-            mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
-            mock_date.fromisocalendar = date.fromisocalendar
             run_weekly_digest()
 
         mock_meta_alert.assert_called_once_with(mock_archive, "http://apprise/notify")
@@ -530,12 +493,9 @@ class TestRunWeeklyDigest:
         with (
             patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
             patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
-            patch("toggl_insights.alerts.date") as mock_date,
+            patch("toggl_insights.alerts.local_today", return_value=self._TODAY),
             patch("toggl_insights.alerts._send_alert", side_effect=fake_send),
         ):
-            mock_date.today.return_value = self._TODAY
-            mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
-            mock_date.fromisocalendar = date.fromisocalendar
             run_weekly_digest()
 
         # Project lines (exclude the total line at the end)
@@ -564,12 +524,9 @@ class TestRunWeeklyDigest:
         with (
             patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
             patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
-            patch("toggl_insights.alerts.date") as mock_date,
+            patch("toggl_insights.alerts.local_today", return_value=self._TODAY),
             patch("toggl_insights.alerts._send_alert", side_effect=fake_send),
         ):
-            mock_date.today.return_value = self._TODAY
-            mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
-            mock_date.fromisocalendar = date.fromisocalendar
             run_weekly_digest()
 
         total_lines = [ln for ln in captured_lines if ln.startswith("Total:")]
@@ -617,12 +574,9 @@ def _run_entrypoint(
     with (
         patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
         patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
-        patch("toggl_insights.alerts.date") as mock_date,
+        patch("toggl_insights.alerts.local_today", return_value=today),
         patch("toggl_insights.alerts._send_alert", side_effect=_recorder(sent)),
     ):
-        mock_date.today.return_value = today
-        mock_date.side_effect = lambda *a, **kw: date(*a, **kw)
-        mock_date.fromisocalendar = date.fromisocalendar
         fn()
     return sent, mock_archive
 

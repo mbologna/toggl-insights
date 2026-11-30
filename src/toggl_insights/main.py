@@ -4,10 +4,10 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal
-from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
@@ -18,6 +18,9 @@ from toggl_insights.toggl import (
     TogglArchive,
     TogglReportsClient,
     date_range_for_granularity,
+    entry_day,
+    local_today,
+    local_tz,
     match_descriptions,
     number_map_env,
     recurring_descriptions,
@@ -33,8 +36,6 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 load_dotenv()
-
-app = FastAPI(title="Toggl Insights")
 
 _DASHBOARD_HTML = os.path.join(os.path.dirname(__file__), "templates", "dashboard.html")
 _DB_PATH = os.environ.get("TOGGL_DB_PATH", "/data/toggl.db")
@@ -62,6 +63,9 @@ _SESSIONS_WEEKLY_HISTORY_WEEKS = 26
 # (its failures are only logged — see _background_sync_loop — never surfaced
 # otherwise).
 _last_sync_completed_at: float | None = None
+# When the sync thread started: until a first run succeeds, /health measures
+# staleness from here, so a thread that never gets through is caught too.
+_sync_started_at: float | None = None
 # True while the full-history check runs: on the free tier's quota it can wait
 # an hour per 402, holding up the hourly sync, which /health must not take for
 # a stuck thread.
@@ -75,8 +79,6 @@ GRANULARITIES = ["daily", "weekly", "monthly", "yearly"]
 
 # Module-level client so the projects cache persists across refreshes
 _client: TogglReportsClient | None = None
-
-_sync_thread_started = False
 
 
 def _get_client() -> TogglReportsClient:
@@ -167,7 +169,7 @@ def _check_history_if_due(now: datetime | None = None) -> None:
     """
     global _history_check_running
     archive = TogglArchive(_DB_PATH)
-    tz = ZoneInfo(os.environ.get("ALERT_TIMEZONE") or "Europe/Rome")
+    tz = local_tz()
     now = now or datetime.now(tz)
     reached = archive.get_meta(_BACKFILL_FROM_KEY)
     last = archive.get_meta(_HISTORY_CHECKED_KEY)
@@ -243,13 +245,21 @@ def _background_sync_loop() -> None:
         time.sleep(_SYNC_INTERVAL_SECONDS)
 
 
-@app.on_event("startup")
 def _start_background_sync() -> None:
-    global _sync_thread_started
-    if _sync_thread_started:
+    global _sync_started_at
+    if _sync_started_at is not None:
         return
-    _sync_thread_started = True
+    _sync_started_at = time.monotonic()
     threading.Thread(target=_background_sync_loop, daemon=True, name="toggl-sync").start()
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    _start_background_sync()
+    yield
+
+
+app = FastAPI(title="Toggl Insights", lifespan=_lifespan)
 
 
 def _build_api_data() -> dict:
@@ -317,12 +327,13 @@ def health() -> dict:
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    if _last_sync_completed_at is not None and not _history_check_running:
-        stale_for = time.monotonic() - _last_sync_completed_at
+    last_success = _last_sync_completed_at if _last_sync_completed_at is not None else _sync_started_at
+    if last_success is not None and not _history_check_running:
+        stale_for = time.monotonic() - last_success
         if stale_for > _STALE_SYNC_AFTER_SECONDS:
             raise HTTPException(
                 status_code=503,
-                detail=f"background sync stale for {stale_for:.0f}s (last success over {_STALE_SYNC_AFTER_SECONDS}s ago)",
+                detail=f"background sync stale for {stale_for:.0f}s (no success in the last {_STALE_SYNC_AFTER_SECONDS}s)",
             )
 
     return {"status": "ok"}
@@ -375,7 +386,7 @@ def _build_sessions_data(archive: TogglArchive, today: date) -> dict:
     result = []
     for description in recurring_descriptions(recent, today, REPORT_ROUTINES):
         entries = [e for e in archive.get_description_entries(description) if e["duration"] > 0]
-        dated = [(TogglReportsClient._entry_date(e), e) for e in entries]
+        dated = [(entry_day(e), e) for e in entries]
 
         weeks: dict[str, list[dict]] = {}
         for entry_date, entry in dated:
@@ -399,7 +410,7 @@ def _build_sessions_data(archive: TogglArchive, today: date) -> dict:
 
 @app.get("/api/sessions")
 def api_sessions() -> dict:
-    return _cached("sessions", lambda: _build_sessions_data(TogglArchive(_DB_PATH), date.today()))
+    return _cached("sessions", lambda: _build_sessions_data(TogglArchive(_DB_PATH), local_today()))
 
 
 def _build_typical_session(
@@ -418,11 +429,7 @@ def _build_typical_session(
     description.
     """
     since = today - timedelta(weeks=weeks)
-    entries = [
-        e
-        for e in archive.get_described_entries(since=since.isoformat())
-        if since <= TogglReportsClient._entry_date(e) < today
-    ]
+    entries = [e for e in archive.get_described_entries(since=since.isoformat()) if since <= entry_day(e) < today]
     matches = match_descriptions(query, (e["description"] for e in entries))
     if not matches:
         raise HTTPException(status_code=404, detail=f"no entries matching {query!r} in the last {weeks} weeks")
@@ -455,7 +462,7 @@ def api_sessions_typical(
     weeks: Annotated[int, Query(ge=1, le=52)] = 4,
     mode: Literal["sum", "span"] = "sum",
 ) -> dict:
-    return _build_typical_session(TogglArchive(_DB_PATH), description, weeks, date.today(), mode)
+    return _build_typical_session(TogglArchive(_DB_PATH), description, weeks, local_today(), mode)
 
 
 @app.get("/", response_class=FileResponse)

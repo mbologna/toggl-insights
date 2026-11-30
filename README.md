@@ -79,7 +79,7 @@ Projects are discovered dynamically from Toggl (`GET /me/projects`, cached 24h)
 | `OVER_TARGET_THRESHOLD` | no | `0.5` | alerts | Fraction over `TOGGL_WEEKLY_TARGETS` that gets a ⚠ in the digest |
 | `ALERT_COOLDOWN_DAYS` | no | `5` | alerts | Minimum days between repeats of the lapsed-routine (per activity) and no-projects alerts |
 | `ALERT_DRY_RUN` | no | — | alerts | Log alerts instead of sending them (cooldowns still update) |
-| `ALERT_TIMEZONE` | no | `UTC` | alerts | Timezone used to bucket entries into local days/weeks/months |
+| `ALERT_TIMEZONE` | no | `UTC` | all | What "today" is, and the hour of the daily history check (03:00). Entry days and hours follow the offsets in Toggl's own timestamps, i.e. your Toggl profile's timezone |
 | `APPRISE_TIMEOUT` | no | `15` | alerts | Seconds each Apprise POST may wait to connect and for each read; generous for a cold cross-cluster Tailscale path between infrequent alert runs |
 | `CLEANUP_STUB_RATIO` / `CLEANUP_STUB_MIN_SECS` | no | `0.10` / `60` | cleanup | An entry shorter than this share of its activity's median, or than this many seconds, is a stub |
 | `CLEANUP_DAILY_RATIO` / `CLEANUP_DAILY_MIN_DAYS` | no | `0.9` / `8` | cleanup | An activity is once a day (same-day entries get merged) when at least this share of its days, over at least this many days in 12 weeks, have a single entry |
@@ -297,9 +297,10 @@ workspace ID or Toggl itself is broken.
 ## `/health`
 
 Returns `503` if the SQLite archive isn't reachable, or if the background sync
-thread's last successful run is older than 3 hours — the latter catches a
-sync thread silently stuck in an exception loop, which would otherwise just
-serve increasingly stale data forever. Never flags staleness while the daily
+thread's last successful run is older than 3 hours (before its first success:
+if it started more than 3 hours ago). That catches a sync thread silently
+stuck in an exception loop, which would otherwise just serve increasingly
+stale data forever. Never flags staleness while the daily
 history check runs (on the free tier's quota it can legitimately take hours).
 
 ## Deployment

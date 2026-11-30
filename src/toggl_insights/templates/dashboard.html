@@ -613,7 +613,7 @@
       const el = document.getElementById(`legend-${granularity}`);
       el.innerHTML = _projects.map(p => `
         <span class="legend-item" data-id="${p.id}" onclick="toggleProject(${p.id})">
-          <span class="legend-dot" style="background:${p.color}"></span>${p.name}
+          <span class="legend-dot" style="background:${_escHtml(p.color)}"></span>${_escHtml(p.name)}
         </span>`).join('');
     }
 
@@ -809,7 +809,7 @@
         const total = dailyRows.reduce((sum, r) => sum + (r[String(p.id)] ?? 0), 0);
         return `
           <div class="stat-card" style="border-top:2px solid ${p.color}">
-            <div class="label">${p.name}</div>
+            <div class="label">${_escHtml(p.name)}</div>
             <div class="value" style="color:${p.color}">${total.toFixed(1)}h</div>
             <div class="deviation">total in range</div>
           </div>`;
@@ -945,7 +945,7 @@
 
         return `
           <div class="stat-card" style="border-top:2px solid ${p.color}">
-            <div class="label">${p.name} — ${last.period}</div>
+            <div class="label">${_escHtml(p.name)} — ${last.period}</div>
             <div class="value" style="color:${p.color}">${lastVal.toFixed(1)}h</div>
             ${badge ? `<div class="deviation">${badge}</div>` : ''}
             ${targetHtml}
@@ -1163,7 +1163,7 @@
           </div></div>`;
         }
         return `<div class="stat-card" style="border-top:2px solid ${p.color}">
-          <div class="label">${p.name}</div>
+          <div class="label">${_escHtml(p.name)}</div>
           <div class="value" style="color:${p.color}">${h.toFixed(1)}h</div>
           ${targetHtml}
           ${badge ? `<div class="deviation">${badge}</div>` : ''}
@@ -1190,7 +1190,7 @@
         const pct = Math.min(actual / goal * 100, 100);
         const onTrack = actual >= (daysElapsed / daysInYear) * goal;
         return `<div class="stat-card" style="border-top:2px solid ${p.color}">
-          <div class="label">${p.name} ${currentYear}</div>
+          <div class="label">${_escHtml(p.name)} ${currentYear}</div>
           <div class="value" style="color:${p.color}">${actual.toFixed(1)}h</div>
           <div class="deviation">of ${goal.toFixed(0)}h · ${onTrack ? '<span class="up">✓ On pace</span>' : '<span class="down">Behind</span>'}</div>
           <div class="target-row"><div class="progress-track">
@@ -1498,7 +1498,7 @@
 
         return `
           <div class="stat-card" style="flex:1 1 220px; border-top:2px solid ${p.color}">
-            <div class="label">${p.name} — ${currentYear}</div>
+            <div class="label">${_escHtml(p.name)} — ${currentYear}</div>
             <div class="value" style="color:${p.color}">${actual.toFixed(1)}h</div>
             <div class="deviation">of ${goal.toFixed(0)}h goal (${pct.toFixed(0)}%) · ${badge}</div>
             <div class="target-row">
@@ -1659,7 +1659,7 @@
 
         tsEl.textContent = 'Last refreshed: ' + new Date().toLocaleTimeString();
       } catch (err) {
-        errorBanner.innerHTML = `<div class="error-msg">Failed to load data: ${err.message}</div>`;
+        errorBanner.innerHTML = `<div class="error-msg">Failed to load data: ${_escHtml(err.message)}</div>`;
         errorBanner.style.display = 'block';
         tsEl.textContent = 'Refresh failed';
       } finally {

@@ -1,10 +1,12 @@
 """Unit tests for toggl_insights.toggl's Reports API fetch, pagination, and retry/backoff behavior."""
 
 import sqlite3
+import time
 from contextlib import closing
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import Mock, patch
 
+import pytest
 import requests
 
 from toggl_insights.toggl import (
@@ -14,8 +16,10 @@ from toggl_insights.toggl import (
     REPORT_ROUTINES,
     TogglArchive,
     TogglReportsClient,
+    entry_day,
     format_duration,
     load_ignored_descriptions,
+    local_today,
     match_descriptions,
     number_map_env,
     parse_iso,
@@ -259,6 +263,37 @@ class TestTogglArchiveEarliestEntryTime:
             ]
         )
         assert archive.get_earliest_entry_time() == "2025-01-01T10:00:00Z"
+
+
+class TestDays:
+    """Entry days and hours come from Toggl's own offsets; ALERT_TIMEZONE only decides today."""
+
+    @pytest.fixture
+    def tokyo_process(self, monkeypatch):
+        monkeypatch.setenv("TZ", "Asia/Tokyo")
+        time.tzset()
+        yield
+        monkeypatch.undo()
+        time.tzset()
+
+    def test_entry_day_keeps_the_timestamp_offset(self):
+        assert entry_day({"start": "2026-06-22T23:30:00-02:00"}) == date(2026, 6, 22)
+
+    def test_hour_of_day_ignores_the_process_timezone(self, tmp_path, tokyo_process):
+        archive = TogglArchive(str(tmp_path / "toggl.db"))
+        archive.upsert(
+            [{"id": 1, "project_id": 1, "start": "2026-04-01T08:00:00+02:00", "stop": "x", "duration": 3600}]
+        )
+        assert archive.get_hourofday_totals() == [{"dow": 2, "hour": 8, "hours": 1.0}]
+
+    def test_today_follows_alert_timezone(self, monkeypatch):
+        late = datetime(2026, 6, 22, 23, 30, tzinfo=UTC)
+        with patch("toggl_insights.toggl.datetime", wraps=datetime) as fake:
+            fake.now.side_effect = lambda tz: late.astimezone(tz)
+            monkeypatch.setenv("ALERT_TIMEZONE", "Europe/Rome")
+            assert local_today() == date(2026, 6, 23)
+            monkeypatch.delenv("ALERT_TIMEZONE")
+            assert local_today() == date(2026, 6, 22)
 
 
 class TestTogglArchiveDailyTotals:
