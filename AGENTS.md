@@ -30,6 +30,10 @@ Dockerfile                     # two stages: uv sync --locked into /opt/venv, th
   ones, each its own priority group, tried in order and retried once before
   the next. It returns False rather than raising; check it when sending
   matters.
+- Only main.py's sync thread reads from Toggl and only cleanup.py writes to
+  it; alerts read the archive alone. A change to what the archive stores
+  bumps `TogglArchive.SCHEMA_VERSION`, which triggers one full history
+  re-fetch to fill the new fields in.
 - The image: non-root (uid 1000), no pip, nothing written outside `/tmp`
   or a mounted volume.
 

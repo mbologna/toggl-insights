@@ -11,19 +11,20 @@ import logging
 import os
 import sys
 import urllib.parse
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import apprise
 from dotenv import load_dotenv
 
 from toggl_insights.toggl import (
     CURRENT_ROUTINE,
+    LAST_SYNC_KEY,
     REPORT_ROUTINES,
     TogglArchive,
-    TogglReportsClient,
     entry_day,
     format_duration,
     local_today,
+    local_tz,
     number_map_env,
     parse_iso,
     recurring_descriptions,
@@ -137,25 +138,11 @@ def _notify(apprise_url: str, title: str, body: str) -> bool:
     return bool(notifier.notify(title=title, body=body, notify_type="info", tag="alert"))
 
 
-def _get_client_and_archive() -> tuple[TogglReportsClient, TogglArchive]:
-    """Build a Toggl client + archive, reading from the archive as-is.
-
-    Deliberately does NOT sync fresh entries from the Reports API — every
-    entrypoint below used to independently re-fetch the latest 90-120 days on
-    every run, each drawing from the same hourly Reports API quota as all the
-    other alert CronJobs *and* the dashboard's own background sync thread
-    (main.py's _background_sync_loop), which already keeps this same
-    SQLite archive (shared via the toggl-insights-data PVC) fresh at least
-    hourly. Reading it as-is here means alerts are never more than ~1h stale
-    and no longer burn their own share of the quota at all.
-    """
-    api_token = os.environ["TOGGL_API_TOKEN"]
-    workspace_id = int(os.environ["TOGGL_WORKSPACE_ID"])
-    db_path = os.environ.get("TOGGL_DB_PATH", "/data/toggl.db")
-
-    client = TogglReportsClient(api_token, workspace_id)
-    archive = TogglArchive(db_path)
-    return client, archive
+def _archive() -> TogglArchive:
+    """The archive the dashboard's background thread keeps in line with Toggl
+    (shared through the toggl-insights-data PVC). Alerts only read it: they
+    never call Toggl, so they spend none of its quota and need no token."""
+    return TogglArchive(os.environ.get("TOGGL_DB_PATH", "/data/toggl.db"))
 
 
 def _is_dry_run() -> bool:
@@ -176,37 +163,42 @@ def _send_alert(apprise_url: str, title: str, lines: list[str]) -> bool:
     return False
 
 
-def _alert_on_empty_projects(archive: TogglArchive, apprise_url: str) -> None:
-    """Meta-alert for the one failure mode every run_* function used to just
-    log and silently swallow: get_projects() returning nothing, whether from
-    an expired/invalid token, a wrong workspace ID, a Toggl outage, or (far
-    less likely) a genuinely empty workspace. Without this, a broken token
-    means no trend/pace/digest/over-target alert ever fires again, with
-    nothing surfacing that anywhere — the same kind of silence that let the
-    workspace_id bug go unnoticed for as long as it did.
+def _alert_if_stale(archive: TogglArchive, apprise_url: str) -> None:
+    """Meta-alert when no sync with Toggl has completed for ALERT_STALE_HOURS
+    (default 6). An expired token, a wrong workspace ID, a Toggl outage or a
+    stopped dashboard all leave the archive unchanged, and every report then
+    describes old data without saying so.
 
     project_id 0 is a sentinel reserved for alerts not tied to one project.
     """
+    stale_after = timedelta(hours=float(os.environ.get("ALERT_STALE_HOURS") or 6))
+    synced = archive.get_meta(LAST_SYNC_KEY)
+    if synced and datetime.now(tz=UTC) - datetime.fromisoformat(synced) < stale_after:
+        return
     cooldown_days = int(os.environ.get("ALERT_COOLDOWN_DAYS", "5"))
-    if archive.is_on_cooldown("no_projects", 0, cooldown_days):
-        logger.info("Skipping no-projects alert — on cooldown (%dd)", cooldown_days)
+    if archive.is_on_cooldown("stale_archive", 0, cooldown_days):
+        logger.info("Skipping stale-archive alert — on cooldown (%dd)", cooldown_days)
         return
 
+    if synced:
+        at = datetime.fromisoformat(synced).astimezone(local_tz())
+        since = f"since {_day_month(at.date())} {at:%H:%M}"
+    else:
+        since = "yet"
     lines = [
-        "Toggl returned no active projects — the API token may be invalid or "
-        "expired, the workspace ID may be wrong, or Toggl itself may be down. "
-        "No digest or monthly report can run until this is fixed.",
+        f"The archive hasn't completed a sync with Toggl {since}. Check the dashboard's "
+        "log, the API token and the workspace ID: until then reports describe old data.",
     ]
-    if _send_alert(apprise_url, "Toggl Insights: alerting is down", lines):
-        archive.mark_alerted("no_projects", [0])
+    if _send_alert(apprise_url, "Toggl Insights: archive not synced", lines):
+        archive.mark_alerted("stale_archive", [0])
 
 
-def _projects_or_alert(client: TogglReportsClient, archive: TogglArchive, apprise_url: str) -> list[dict]:
-    """Active projects, raising the no-projects meta-alert when there are none."""
-    projects = client.get_projects()
+def _projects(archive: TogglArchive, apprise_url: str) -> list[dict]:
+    """The archive's projects, after raising the stale-archive meta-alert if due."""
+    _alert_if_stale(archive, apprise_url)
+    projects = archive.get_projects()
     if not projects:
-        logger.warning("No active projects found.")
-        _alert_on_empty_projects(archive, apprise_url)
+        logger.warning("No projects in the archive.")
     return projects
 
 
@@ -325,10 +317,10 @@ def run_weekly_digest() -> None:
     threshold = float(os.environ.get("TREND_ALERT_THRESHOLD", "0.25"))
     over_threshold = float(os.environ.get("OVER_TARGET_THRESHOLD", "0.5"))
 
-    client, archive = _get_client_and_archive()
+    archive = _archive()
     today = local_today()
 
-    projects = _projects_or_alert(client, archive, apprise_url)
+    projects = _projects(archive, apprise_url)
     if not projects:
         return
 
@@ -417,10 +409,10 @@ def run_monthly_report() -> None:
     apprise_url = os.environ["APPRISE_URL"]
     threshold = float(os.environ.get("TREND_ALERT_THRESHOLD", "0.25"))
 
-    client, archive = _get_client_and_archive()
+    archive = _archive()
     today = local_today()
 
-    projects = _projects_or_alert(client, archive, apprise_url)
+    projects = _projects(archive, apprise_url)
     if not projects:
         return
 
@@ -488,7 +480,8 @@ def run_session_gap_alerts() -> None:
     apprise_url = os.environ["APPRISE_URL"]
     cooldown_days = int(os.environ.get("ALERT_COOLDOWN_DAYS", "5"))
 
-    _, archive = _get_client_and_archive()
+    archive = _archive()
+    _alert_if_stale(archive, apprise_url)
     today = local_today()
     window_weeks = CURRENT_ROUTINE[0][0]
     window_start = today - timedelta(weeks=window_weeks)

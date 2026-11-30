@@ -10,6 +10,7 @@ import pytest
 import requests
 
 from toggl_insights.toggl import (
+    NO_PROJECT_ID,
     RATE_LIMIT_MAX_RETRIES,
     RATE_LIMIT_RETRY_BUFFER_SECONDS,
     RATE_LIMIT_RETRY_DELAY_SECONDS,
@@ -24,6 +25,7 @@ from toggl_insights.toggl import (
     number_map_env,
     parse_iso,
     recurring_descriptions,
+    row_of,
     session_stats,
     sparkline,
     visit_stats,
@@ -69,11 +71,26 @@ class TestFetchChunkRetry:
                 "id": 1,
                 "project_id": 456,
                 "description": "",
+                "task_id": None,
+                "billable": False,
+                "tag_ids": [],
                 "start": "2026-01-01T10:00:00Z",
                 "stop": "2026-01-01T11:00:00Z",
                 "duration": 3600,
             }
         ]
+
+    def test_copies_tags_task_and_billable_from_the_row(self):
+        client = self._make_client()
+        row = {
+            **_row(None, [{"id": 1, "start": "2026-01-01T10:00:00Z", "stop": "2026-01-01T11:00:00Z", "seconds": 60}]),
+            "tag_ids": [5, 3],
+            "task_id": 9,
+            "billable": True,
+        }
+        with patch("requests.post", return_value=_reports_response([row])):
+            ((entry,), _) = client._fetch_chunk("2026-01-01", "2026-01-31")
+        assert (entry["project_id"], entry["tag_ids"], entry["task_id"], entry["billable"]) == (None, [3, 5], 9, True)
 
     def test_splits_a_range_that_does_not_fit_one_page(self):
         """The API's next-page cursor skips entries, so a truncated range is split in half instead."""
@@ -362,10 +379,10 @@ class TestFetchDescription:
         assert [e["description"] for e in result] == ["Yoga", "Yoga"]
 
 
-class TestTogglArchiveDescriptions:
-    """Test the description column, its migration, and the re-backfill bookkeeping."""
+class TestTogglArchiveSchema:
+    """The in-place migrations, entry fields and catalogs."""
 
-    def test_migrates_legacy_db_without_description_column(self, tmp_path):
+    def test_migrates_a_first_version_db(self, tmp_path):
         db_path = str(tmp_path / "toggl.db")
         with closing(sqlite3.connect(db_path)) as conn, conn:
             conn.execute(
@@ -376,59 +393,85 @@ class TestTogglArchiveDescriptions:
 
         archive = TogglArchive(db_path)
 
-        assert archive.has_missing_descriptions()
+        assert archive.schema_version() == 1
         assert archive.get_entries(1) == [{"start": "2026-01-01T10:00:00Z", "duration": 3600}]
+        assert archive.rows_by_id() == {1: (1, "2026-01-01T10:00:00Z", 3600, None, None, 0, "[]")}
 
-    def test_upsert_stores_description_and_fills_legacy_rows(self, tmp_path):
+    def test_upsert_stores_every_field(self, tmp_path):
         archive = TogglArchive(str(tmp_path / "toggl.db"))
-        archive.upsert(
-            [
-                {
-                    "id": 1,
-                    "project_id": 1,
-                    "description": "Yoga",
-                    "start": "2026-01-01T10:00:00Z",
-                    "stop": "x",
-                    "duration": 3600,
-                },
-                {
-                    "id": 2,
-                    "project_id": 1,
-                    "description": "Cycling",
-                    "start": "2026-01-02T10:00:00Z",
-                    "stop": "x",
-                    "duration": 1800,
-                },
-                {
-                    "id": 3,
-                    "project_id": 2,
-                    "description": "Yoga",
-                    "start": "2026-01-03T10:00:00Z",
-                    "stop": "x",
-                    "duration": 4200,
-                },
-            ]
+        entry = {
+            "id": 1,
+            "project_id": None,
+            "description": "Yoga",
+            "task_id": 4,
+            "billable": True,
+            "tag_ids": [9, 2],
+            "start": "2026-01-01T10:00:00Z",
+            "stop": "x",
+            "duration": 3600,
+        }
+        archive.upsert([entry])
+        assert (
+            archive.rows_by_id() == {1: row_of(entry)} == {1: (0, "2026-01-01T10:00:00Z", 3600, "Yoga", 4, 1, "[2, 9]")}
         )
+        assert archive.get_description_entries("Yoga") == [{"start": "2026-01-01T10:00:00Z", "duration": 3600}]
 
-        assert archive.get_description_entries("Yoga") == [
-            {"start": "2026-01-01T10:00:00Z", "duration": 3600},
-            {"start": "2026-01-03T10:00:00Z", "duration": 4200},
-        ]
-        assert not archive.has_missing_descriptions()
-
-    def test_entries_without_description_are_not_missing(self, tmp_path):
+    def test_catalogs(self, tmp_path):
         archive = TogglArchive(str(tmp_path / "toggl.db"))
-        archive.upsert([{"id": 1, "project_id": 1, "start": "2026-01-01T10:00:00Z", "stop": "x", "duration": 60}])
-        assert not archive.has_missing_descriptions()
+        archive.upsert_catalogs(
+            {
+                "projects": [
+                    {"id": 2, "name": "beta", "color": "#2", "active": True, "client_id": 7},
+                    {"id": 1, "name": "Alpha", "color": "#1", "active": True},
+                    {"id": 3, "name": "Archived", "color": "#3", "active": False},
+                ],
+                "tags": [{"id": 5, "name": "Outdoors"}],
+                "clients": [{"id": 7, "name": "Acme"}],
+            }
+        )
+        assert [p["name"] for p in archive.get_projects()] == ["Alpha", "beta"]
+        assert archive.get_tags() == [{"id": 5, "name": "Outdoors"}]
 
-    def test_clear_missing_descriptions(self, tmp_path):
+        archive.upsert([{"id": 1, "project_id": None, "start": "2026-01-01T10:00:00Z", "stop": "x", "duration": 60}])
+        assert archive.get_projects()[-1] == {"id": NO_PROJECT_ID, "name": "No project", "color": ""}
+
+    def test_unknown_catalog_ids(self, tmp_path):
         archive = TogglArchive(str(tmp_path / "toggl.db"))
-        archive.upsert([{"id": 1, "project_id": 1, "start": "2026-01-01T10:00:00Z", "stop": "x", "duration": 60}])
-        with closing(sqlite3.connect(archive.db_path)) as conn, conn:
-            conn.execute("UPDATE time_entries SET description = NULL")
+        assert archive.unknown_catalog_ids([]) == {("projects", 0)}
+        archive.upsert_catalogs({"projects": [{"id": 1, "name": "A"}], "tags": [{"id": 5, "name": "T"}]})
+        entries = [{"project_id": 1, "tag_ids": [5]}, {"project_id": None}, {"project_id": 2, "tag_ids": [5, 6]}]
+        assert archive.unknown_catalog_ids(entries) == {("project", 2), ("tag", 6)}
 
-        assert archive.clear_missing_descriptions() == 1
-        assert not archive.has_missing_descriptions()
+
+class TestGetCatalogs:
+    @staticmethod
+    def _response(items: list[dict]) -> Mock:
+        response = Mock()
+        response.json.return_value = items
+        return response
+
+    def test_keeps_this_workspace_only(self):
+        client = TogglReportsClient("token", 123)
+        responses = {
+            "projects": [{"id": 1, "workspace_id": 123}, {"id": 2, "workspace_id": 999}],
+            "tags": [{"id": 5, "workspace_id": 123}],
+            "clients": [{"id": 7, "wid": 123}, {"id": 8, "wid": 999}],
+        }
+        with patch(
+            "requests.get", side_effect=lambda url, **kw: self._response(responses[url.rsplit("/", 1)[1]])
+        ) as get:
+            catalogs = client.get_catalogs()
+        assert catalogs == {
+            "projects": [{"id": 1, "workspace_id": 123}],
+            "tags": [{"id": 5, "workspace_id": 123}],
+            "clients": [{"id": 7, "wid": 123}],
+        }
+        assert get.call_args_list[0].kwargs["params"] == {"include_archived": "true"}
+
+    def test_none_when_one_fails(self):
+        client = TogglReportsClient("token", 123)
+        with patch("requests.get", side_effect=requests.exceptions.ConnectionError("down")):
+            assert client.get_catalogs() is None
 
 
 class TestSessionStats:

@@ -14,7 +14,9 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 
 from toggl_insights.toggl import (
+    LAST_SYNC_KEY,
     REPORT_ROUTINES,
+    SCHEMA_VERSION_KEY,
     TogglArchive,
     TogglReportsClient,
     date_range_for_granularity,
@@ -77,8 +79,10 @@ _RECONCILE_MAX_FRACTION = 0.2
 
 GRANULARITIES = ["daily", "weekly", "monthly", "yearly"]
 
-# Module-level client so the projects cache persists across refreshes
 _client: TogglReportsClient | None = None
+# Project and tag ids still unnamed after the last catalog refresh (deleted in
+# Toggl, say): they don't trigger another until the daily forced one.
+_unresolved_catalog_ids: set[tuple[str, int]] = set()
 
 
 def _get_client() -> TogglReportsClient:
@@ -101,9 +105,27 @@ def _sync_archive_once() -> None:
     else:
         archive.upsert(raw)
         logger.warning("Incomplete Toggl fetch: not checking for deleted entries this run")
+    _refresh_catalogs(archive, raw)
+    if complete:
+        archive.set_meta(LAST_SYNC_KEY, datetime.now(tz=UTC).isoformat())
     _responses.clear()
     logger.info("Synced %d entries (%s → %s)", len(raw), start_date, end_date)
     _last_sync_completed_at = time.monotonic()
+
+
+def _refresh_catalogs(archive: TogglArchive, entries: list[dict], force: bool = False) -> None:
+    """Fetch projects, tags and clients when forced (the daily history check),
+    when the archive has none, or when the entries use ones it can't name yet,
+    so a project created today is named within the hour."""
+    global _unresolved_catalog_ids
+    if not force and archive.unknown_catalog_ids(entries) <= _unresolved_catalog_ids:
+        return
+    catalogs = _get_client().get_catalogs()
+    if catalogs is None:
+        return
+    archive.upsert_catalogs(catalogs)
+    _unresolved_catalog_ids = archive.unknown_catalog_ids(entries)
+    logger.info("Stored %s", ", ".join(f"{len(items)} {name}" for name, items in catalogs.items()))
 
 
 def _apply_window(archive: TogglArchive, raw: list[dict], start_date: str, end_date: str) -> dict[str, int]:
@@ -112,7 +134,7 @@ def _apply_window(archive: TogglArchive, raw: list[dict], start_date: str, end_d
     updated and removed, and how many removals were refused (see
     _remove_deleted_entries)."""
     before = archive.rows_by_id()
-    stored = [e for e in raw if e.get("id") and e.get("project_id") and e.get("stop")]
+    stored = [e for e in raw if e.get("id") and e.get("stop")]
     added = sum(e["id"] not in before for e in stored)
     updated = sum(e["id"] in before and before[e["id"]] != row_of(e) for e in stored)
     archive.upsert(raw)
@@ -159,13 +181,15 @@ def _check_history_if_due(now: datetime | None = None) -> None:
     older entries never reached the archive, nor did history a broken fetch
     had skipped. Due once per local day from _HISTORY_CHECK_HOUR, and at once
     when no complete check is recorded, when TOGGL_HISTORY_START_DATE moved
-    earlier than a complete check reached, or when old rows still lack a
-    description. That first check starts from TOGGL_HISTORY_START_DATE; later
-    ones from the day before the earliest archived entry, so the empty years
-    before it aren't fetched every night. An incomplete fetch only upserts what
-    came back (removing on a partial list could delete valid entries) and is
-    retried at the next hourly run. Every attempt is recorded for the weekly
-    cleanup report.
+    earlier than a complete check reached, or when the archive's schema
+    version is older than TogglArchive.SCHEMA_VERSION (rows archived before
+    lack the new fields). That first check starts from
+    TOGGL_HISTORY_START_DATE; later ones from the day before the earliest
+    archived entry, so the empty years before it aren't fetched every night.
+    It also refreshes the projects, tags and clients. An incomplete fetch only
+    upserts what came back (removing on a partial list could delete valid
+    entries) and is retried at the next hourly run. Every attempt is recorded
+    for the weekly cleanup report.
     """
     global _history_check_running
     archive = TogglArchive(_DB_PATH)
@@ -173,12 +197,12 @@ def _check_history_if_due(now: datetime | None = None) -> None:
     now = now or datetime.now(tz)
     reached = archive.get_meta(_BACKFILL_FROM_KEY)
     last = archive.get_meta(_HISTORY_CHECKED_KEY)
-    missing_descriptions = archive.has_missing_descriptions()
-    from_start = reached is None or reached > _TOGGL_HISTORY_START_DATE
+    outdated = archive.schema_version() < TogglArchive.SCHEMA_VERSION
+    from_start = reached is None or reached > _TOGGL_HISTORY_START_DATE or outdated
     new_day = last is None or (
         datetime.fromisoformat(last).astimezone(tz).date() < now.date() and now.hour >= _HISTORY_CHECK_HOUR
     )
-    if not (from_start or missing_descriptions or new_day):
+    if not (from_start or new_day):
         return
 
     earliest = archive.get_earliest_entry_time()
@@ -204,10 +228,13 @@ def _check_history_if_due(now: datetime | None = None) -> None:
         return
 
     counts = _apply_window(archive, raw, start_date, end_date)
+    _refresh_catalogs(archive, raw, force=True)
     _responses.clear()
     archive.record_history_check(complete=True, **counts)
     if from_start:
         archive.set_meta(_BACKFILL_FROM_KEY, start_date)
+    if outdated:
+        archive.set_meta(SCHEMA_VERSION_KEY, str(TogglArchive.SCHEMA_VERSION))
     archive.set_meta(_HISTORY_CHECKED_KEY, datetime.now(tz=UTC).isoformat())
     logger.info(
         "History check: %d added, %d updated, %d removed, %d removals refused",
@@ -216,12 +243,6 @@ def _check_history_if_due(now: datetime | None = None) -> None:
         counts["removed"],
         counts["refused"],
     )
-    # Only trust a non-empty fetch: clearing after an empty one would
-    # permanently skip the description re-backfill.
-    if missing_descriptions and raw:
-        cleared = archive.clear_missing_descriptions()
-        if cleared:
-            logger.info("Marked %d archived entries no longer in Toggl as description-less", cleared)
 
 
 def _background_sync_loop() -> None:
@@ -271,23 +292,27 @@ def _build_api_data() -> dict:
 
     Response shape:
         {
-            "projects": [{"id": 123, "name": "..."}, ...],
+            "projects": [{"id": 123, "name": "...", "color": "#..."}, ...],
             "daily":    [{"period": "2026-04-01", "123": 1.5, "456": 0.0, ...}, ...],
             "weekly":   [...],
             "monthly":  [...],
             "yearly":   [...],
             "targets":  {"123": 5.0, ...},
+            "yearly_goals": {"123": 200.0, ...},
+            "synced_at": "2026-04-01T10:00:00+00:00",  # last complete sync, or null
         }
+
+    Projects are the archive's active ones, plus "No project" (id 0) when
+    entries without one exist.
     """
     client = _get_client()
     archive = TogglArchive(_DB_PATH)
-
-    # Discover all active projects (cached 24 h in client)
-    projects = client.get_projects()
+    projects = archive.get_projects()
     project_ids = [p["id"] for p in projects]
 
     result: dict = {
-        "projects": [{"id": p["id"], "name": p["name"], "color": p.get("color", "")} for p in projects],
+        "projects": projects,
+        "synced_at": archive.get_meta(LAST_SYNC_KEY),
         "targets": number_map_env("TOGGL_WEEKLY_TARGETS"),
         "yearly_goals": number_map_env("TOGGL_YEARLY_GOALS"),
     }

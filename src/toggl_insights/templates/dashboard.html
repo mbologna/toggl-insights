@@ -1657,7 +1657,10 @@
 
         renderAll();
 
-        tsEl.textContent = 'Last refreshed: ' + new Date().toLocaleTimeString();
+        tsEl.textContent = data.synced_at
+          ? 'Data as of ' + new Date(data.synced_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
+          : 'Not synced with Toggl yet';
+        tsEl.title = 'Last complete sync with Toggl; loaded ' + new Date().toLocaleTimeString();
       } catch (err) {
         errorBanner.innerHTML = `<div class="error-msg">Failed to load data: ${_escHtml(err.message)}</div>`;
         errorBanner.style.display = 'block';

@@ -7,17 +7,17 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from toggl_insights import alerts
 from toggl_insights.alerts import (
-    _alert_on_empty_projects,
+    _alert_if_stale,
     _apprise_api_url,
+    _archive,
     _change,
-    _get_client_and_archive,
     _hours_for_month,
     _hours_for_week,
     _last_completed_iso_week,
@@ -31,7 +31,10 @@ from toggl_insights.alerts import (
     run_session_gap_alerts,
     run_weekly_digest,
 )
-from toggl_insights.toggl import TogglArchive, TogglReportsClient
+from toggl_insights.toggl import LAST_SYNC_KEY, TogglArchive
+
+# A recent LAST_SYNC_KEY, so the stale-archive meta-alert stays quiet.
+_JUST_SYNCED = datetime.now(tz=UTC).isoformat()
 
 
 def _entry(start: str, duration_s: int) -> dict:
@@ -150,79 +153,72 @@ class TestSendAlert:
 
 
 # ---------------------------------------------------------------------------
-# _get_client_and_archive
+# _archive
 # ---------------------------------------------------------------------------
 
 
-class TestGetClientAndArchive:
-    """Regression test for the real TogglReportsClient(api_token, workspace_id)
-    signature — deliberately does NOT mock the constructor itself (unlike the
-    run_* tests below). This is the test that would have caught
-    `TogglReportsClient(api_token)` being called with a missing `workspace_id`
-    argument.
-    """
-
-    def test_builds_real_client_and_archive_without_hitting_the_network(self, monkeypatch, tmp_path):
-        monkeypatch.setenv("TOGGL_API_TOKEN", "fake-token")
-        monkeypatch.setenv("TOGGL_WORKSPACE_ID", "123456")
+class TestArchive:
+    def test_needs_no_toggl_credentials(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("TOGGL_API_TOKEN", raising=False)
+        monkeypatch.delenv("TOGGL_WORKSPACE_ID", raising=False)
         monkeypatch.setenv("TOGGL_DB_PATH", str(tmp_path / "toggl.db"))
 
-        with patch("toggl_insights.toggl.requests.post") as mock_post:
-            client, archive = _get_client_and_archive()
-
-        assert isinstance(client, TogglReportsClient)
-        assert isinstance(archive, TogglArchive)
-        assert client.workspace_id == 123456
-        # The whole point: reads the already-synced archive, no Reports API call.
-        mock_post.assert_not_called()
+        assert _archive().db_path == str(tmp_path / "toggl.db")
 
 
 # ---------------------------------------------------------------------------
-# _alert_on_empty_projects
+# _alert_if_stale
 # ---------------------------------------------------------------------------
 
 
-class TestAlertOnEmptyProjects:
-    """get_projects() returning nothing used to just log a warning and
-    silently return from every run_* function — no notification anywhere.
-    This covers the meta-alert that now fires instead.
-    """
+class TestAlertIfStale:
+    """A sync that stopped completing leaves every report describing old data;
+    this meta-alert says so."""
 
-    def test_sends_alert_and_sets_cooldown(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("ALERT_DRY_RUN", "true")
+    @staticmethod
+    def _archive(tmp_path, synced_hours_ago: float | None) -> TogglArchive:
         archive = TogglArchive(str(tmp_path / "toggl.db"))
+        if synced_hours_ago is not None:
+            synced = datetime.now(tz=UTC) - timedelta(hours=synced_hours_ago)
+            archive.set_meta(LAST_SYNC_KEY, synced.isoformat())
+        return archive
 
-        _alert_on_empty_projects(archive, "http://apprise/notify")
-
-        assert archive.is_on_cooldown("no_projects", 0, cooldown_days=5)
-
-    def test_skips_when_on_cooldown(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("ALERT_DRY_RUN", "true")
-        archive = TogglArchive(str(tmp_path / "toggl.db"))
-        archive.mark_alerted("no_projects", [0])
-
+    def test_quiet_after_a_recent_sync(self, tmp_path):
         with patch("toggl_insights.alerts._send_alert") as mock_send:
-            _alert_on_empty_projects(archive, "http://apprise/notify")
-
+            _alert_if_stale(self._archive(tmp_path, 1), "http://apprise/notify")
         mock_send.assert_not_called()
 
-    def test_sends_actual_payload(self, tmp_path, apprise_stub):
-        ok = apprise_stub(200)
-        archive = TogglArchive(str(tmp_path / "toggl.db"))
+    def test_alerts_when_never_synced(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ALERT_DRY_RUN", "true")
+        archive = self._archive(tmp_path, None)
+        with patch("toggl_insights.alerts._send_alert", return_value=True) as mock_send:
+            _alert_if_stale(archive, "http://apprise/notify")
+        ((_, title, lines),) = (c.args for c in mock_send.call_args_list)
+        assert title == "Toggl Insights: archive not synced"
+        assert "a sync with Toggl yet" in lines[0]
+        assert archive.is_on_cooldown("stale_archive", 0, cooldown_days=5)
 
-        _alert_on_empty_projects(archive, ok.url)
+    def test_alerts_after_stale_hours(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("ALERT_STALE_HOURS", "2")
+        archive = self._archive(tmp_path, 3)
+        with patch("toggl_insights.alerts._send_alert", return_value=True) as mock_send:
+            _alert_if_stale(archive, "http://apprise/notify")
+        assert "since" in mock_send.call_args.args[2][0]
 
-        ((_, _, payload),) = ok.calls
-        assert payload["title"] == "Toggl Insights: alerting is down"
-        assert archive.is_on_cooldown("no_projects", 0, cooldown_days=5)
+    def test_skips_when_on_cooldown(self, tmp_path):
+        archive = self._archive(tmp_path, None)
+        archive.mark_alerted("stale_archive", [0])
+        with patch("toggl_insights.alerts._send_alert") as mock_send:
+            _alert_if_stale(archive, "http://apprise/notify")
+        mock_send.assert_not_called()
 
     def test_undelivered_alert_leaves_no_cooldown(self, tmp_path, apprise_stub):
         down = apprise_stub(500)
-        archive = TogglArchive(str(tmp_path / "toggl.db"))
+        archive = self._archive(tmp_path, None)
 
-        _alert_on_empty_projects(archive, down.url)
+        _alert_if_stale(archive, down.url)
 
-        assert not archive.is_on_cooldown("no_projects", 0, cooldown_days=5)
+        assert not archive.is_on_cooldown("stale_archive", 0, cooldown_days=5)
 
 
 # ---------------------------------------------------------------------------
@@ -382,8 +378,6 @@ class TestRunWeeklyDigest:
     _TODAY = date(2026, 6, 29)
 
     def _make_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("TOGGL_API_TOKEN", "fake-token")
-        monkeypatch.setenv("TOGGL_WORKSPACE_ID", "123456")
         monkeypatch.setenv("APPRISE_URL", "http://apprise/notify")
         monkeypatch.setenv("TOGGL_DB_PATH", ":memory:")
         monkeypatch.setenv("ALERT_DRY_RUN", "true")
@@ -394,14 +388,12 @@ class TestRunWeeklyDigest:
         entries_by_id: dict[int, list[dict]],
         today: date = _TODAY,
     ):
-        mock_client = MagicMock()
-        mock_client.get_projects.return_value = projects
-
         mock_archive = MagicMock()
-        mock_archive.upsert.return_value = 0
+        mock_archive.get_projects.return_value = projects
+        mock_archive.get_meta.return_value = _JUST_SYNCED
         mock_archive.get_entries.side_effect = lambda pid: entries_by_id.get(pid, [])
 
-        return mock_client, mock_archive
+        return mock_archive
 
     def test_sends_correct_lines_when_entries_exist(self, monkeypatch):
         self._make_env(monkeypatch)
@@ -413,7 +405,7 @@ class TestRunWeeklyDigest:
             1: [{"start": "2026-06-22T09:00:00Z", "duration": 45000}],  # 12.5h W26
             2: [{"start": "2026-06-23T10:00:00Z", "duration": 7200}],  # 2.0h W26
         }
-        mock_client, mock_archive = self._make_mocks(projects, entries)
+        mock_archive = self._make_mocks(projects, entries)
 
         sent_calls: list[tuple] = []
 
@@ -422,7 +414,6 @@ class TestRunWeeklyDigest:
             return True
 
         with (
-            patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
             patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
             patch("toggl_insights.alerts.local_today", return_value=self._TODAY),
             patch("toggl_insights.alerts._send_alert", side_effect=fake_send),
@@ -439,12 +430,11 @@ class TestRunWeeklyDigest:
         self._make_env(monkeypatch)
         projects = [{"id": 1, "name": "Reading"}]
         entries: dict[int, list[dict]] = {1: []}
-        mock_client, mock_archive = self._make_mocks(projects, entries)
+        mock_archive = self._make_mocks(projects, entries)
 
         sent_calls: list = []
 
         with (
-            patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
             patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
             patch("toggl_insights.alerts.local_today", return_value=self._TODAY),
             patch("toggl_insights.alerts._send_alert", side_effect=lambda *a, **kw: sent_calls.append(a)),
@@ -453,18 +443,15 @@ class TestRunWeeklyDigest:
 
         assert len(sent_calls) == 0
 
-    def test_alerts_when_no_projects_found(self, monkeypatch):
-        """Wiring check: the real run_weekly_digest() calls through to
-        _alert_on_empty_projects() when get_projects() returns nothing,
-        instead of silently returning like it used to."""
+    def test_checks_the_archive_is_fresh(self, monkeypatch):
+        """Wiring check: the digest raises the stale-archive meta-alert first."""
         self._make_env(monkeypatch)
-        mock_client, mock_archive = self._make_mocks(projects=[], entries_by_id={})
+        mock_archive = self._make_mocks(projects=[], entries_by_id={})
 
         with (
-            patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
             patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
             patch("toggl_insights.alerts.local_today", return_value=self._TODAY),
-            patch("toggl_insights.alerts._alert_on_empty_projects") as mock_meta_alert,
+            patch("toggl_insights.alerts._alert_if_stale") as mock_meta_alert,
         ):
             run_weekly_digest()
 
@@ -482,7 +469,7 @@ class TestRunWeeklyDigest:
             2: [{"start": "2026-06-22T09:00:00Z", "duration": 36000}],  # 10.0h
             3: [{"start": "2026-06-22T09:00:00Z", "duration": 18000}],  # 5.0h
         }
-        mock_client, mock_archive = self._make_mocks(projects, entries)
+        mock_archive = self._make_mocks(projects, entries)
 
         captured_lines: list[str] = []
 
@@ -491,7 +478,6 @@ class TestRunWeeklyDigest:
             return True
 
         with (
-            patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
             patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
             patch("toggl_insights.alerts.local_today", return_value=self._TODAY),
             patch("toggl_insights.alerts._send_alert", side_effect=fake_send),
@@ -513,7 +499,7 @@ class TestRunWeeklyDigest:
             1: [{"start": "2026-06-22T09:00:00Z", "duration": 7200}],  # 2.0h
             2: [{"start": "2026-06-22T09:00:00Z", "duration": 10800}],  # 3.0h
         }
-        mock_client, mock_archive = self._make_mocks(projects, entries)
+        mock_archive = self._make_mocks(projects, entries)
 
         captured_lines: list[str] = []
 
@@ -522,7 +508,6 @@ class TestRunWeeklyDigest:
             return True
 
         with (
-            patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
             patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
             patch("toggl_insights.alerts.local_today", return_value=self._TODAY),
             patch("toggl_insights.alerts._send_alert", side_effect=fake_send),
@@ -555,16 +540,15 @@ def _run_entrypoint(
     on_cooldown: bool = False,
     targets: dict[str, float] | None = None,
 ) -> tuple[list[tuple[str, list[str]]], MagicMock]:
-    """Run an entrypoint against mocked Toggl/archive/Apprise; return (sent, archive)."""
-    monkeypatch.setenv("TOGGL_API_TOKEN", "fake-token")
-    monkeypatch.setenv("TOGGL_WORKSPACE_ID", "123456")
+    """Run an entrypoint against a mocked archive and Apprise; return (sent, archive)."""
+    monkeypatch.delenv("TOGGL_API_TOKEN", raising=False)
     monkeypatch.setenv("APPRISE_URL", "http://apprise/notify")
     monkeypatch.delenv("TREND_ALERT_THRESHOLDS", raising=False)
     monkeypatch.setenv("TOGGL_WEEKLY_TARGETS", json.dumps(targets or {}))
 
-    mock_client = MagicMock()
-    mock_client.get_projects.return_value = projects or []
     mock_archive = MagicMock()
+    mock_archive.get_projects.return_value = projects or []
+    mock_archive.get_meta.return_value = _JUST_SYNCED
     mock_archive.get_entries.side_effect = lambda pid: (entries_by_id or {}).get(pid, [])
     mock_archive.get_described_entries.side_effect = lambda since: [e for e in (described or []) if e["start"] >= since]
     mock_archive.get_last_entry_time.return_value = last_entry
@@ -572,7 +556,6 @@ def _run_entrypoint(
 
     sent: list[tuple[str, list[str]]] = []
     with (
-        patch("toggl_insights.alerts.TogglReportsClient", return_value=mock_client),
         patch("toggl_insights.alerts.TogglArchive", return_value=mock_archive),
         patch("toggl_insights.alerts.local_today", return_value=today),
         patch("toggl_insights.alerts._send_alert", side_effect=_recorder(sent)),
@@ -718,10 +701,21 @@ class TestRunMonthlyReport:
         sent, _ = _run_entrypoint(monkeypatch, run_monthly_report, self._TODAY, projects, {1: []})
         assert sent == []
 
-    def test_alerts_when_no_projects_found(self, monkeypatch):
-        with patch("toggl_insights.alerts._alert_on_empty_projects") as mock_meta_alert:
+    def test_checks_the_archive_is_fresh(self, monkeypatch):
+        with patch("toggl_insights.alerts._alert_if_stale") as mock_meta_alert:
             _run_entrypoint(monkeypatch, run_monthly_report, self._TODAY, projects=[])
         mock_meta_alert.assert_called_once()
+
+    def test_includes_no_project_time(self, monkeypatch):
+        projects = [{"id": 0, "name": "No project", "color": ""}]
+        sent, _ = _run_entrypoint(
+            monkeypatch,
+            run_monthly_report,
+            self._TODAY,
+            projects=projects,
+            entries_by_id={0: [{"start": "2026-06-04T10:00:00Z", "duration": 7200}]},
+        )
+        assert any("No project: 2.0 h" in line for line in sent[0][1])
 
 
 class TestRunSessionGapAlerts:

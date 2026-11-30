@@ -378,6 +378,9 @@ def restore(run_id: str, writer: TogglWriteClient, archive: TogglArchive, log: B
                     {
                         "id": created["id"],
                         "project_id": original.get("project_id"),
+                        "task_id": original.get("task_id"),
+                        "billable": original.get("billable"),
+                        "tag_ids": original.get("tag_ids"),
                         "description": archived["description"],
                         "start": archived["start"],
                         "stop": "x",
