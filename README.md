@@ -297,9 +297,10 @@ workspace ID or Toggl itself is broken.
 ## `/health`
 
 Returns `503` if the SQLite archive isn't reachable, or if the background sync
-thread's last successful run is older than 3 hours — the latter catches a
-sync thread silently stuck in an exception loop, which would otherwise just
-serve increasingly stale data forever. Never flags staleness while the daily
+thread's last successful run is older than 3 hours (before its first success:
+if it started more than 3 hours ago). That catches a sync thread silently
+stuck in an exception loop, which would otherwise just serve increasingly
+stale data forever. Never flags staleness while the daily
 history check runs (on the free tier's quota it can legitimately take hours).
 
 ## Deployment

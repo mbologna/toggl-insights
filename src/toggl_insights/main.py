@@ -4,7 +4,8 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal
 
@@ -36,8 +37,6 @@ logger = logging.getLogger(__name__)
 
 load_dotenv()
 
-app = FastAPI(title="Toggl Insights")
-
 _DASHBOARD_HTML = os.path.join(os.path.dirname(__file__), "templates", "dashboard.html")
 _DB_PATH = os.environ.get("TOGGL_DB_PATH", "/data/toggl.db")
 # How far back the first full-history check reaches. The Reports API has
@@ -64,6 +63,9 @@ _SESSIONS_WEEKLY_HISTORY_WEEKS = 26
 # (its failures are only logged — see _background_sync_loop — never surfaced
 # otherwise).
 _last_sync_completed_at: float | None = None
+# When the sync thread started: until a first run succeeds, /health measures
+# staleness from here, so a thread that never gets through is caught too.
+_sync_started_at: float | None = None
 # True while the full-history check runs: on the free tier's quota it can wait
 # an hour per 402, holding up the hourly sync, which /health must not take for
 # a stuck thread.
@@ -77,8 +79,6 @@ GRANULARITIES = ["daily", "weekly", "monthly", "yearly"]
 
 # Module-level client so the projects cache persists across refreshes
 _client: TogglReportsClient | None = None
-
-_sync_thread_started = False
 
 
 def _get_client() -> TogglReportsClient:
@@ -245,13 +245,21 @@ def _background_sync_loop() -> None:
         time.sleep(_SYNC_INTERVAL_SECONDS)
 
 
-@app.on_event("startup")
 def _start_background_sync() -> None:
-    global _sync_thread_started
-    if _sync_thread_started:
+    global _sync_started_at
+    if _sync_started_at is not None:
         return
-    _sync_thread_started = True
+    _sync_started_at = time.monotonic()
     threading.Thread(target=_background_sync_loop, daemon=True, name="toggl-sync").start()
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    _start_background_sync()
+    yield
+
+
+app = FastAPI(title="Toggl Insights", lifespan=_lifespan)
 
 
 def _build_api_data() -> dict:
@@ -319,12 +327,13 @@ def health() -> dict:
     except Exception as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    if _last_sync_completed_at is not None and not _history_check_running:
-        stale_for = time.monotonic() - _last_sync_completed_at
+    last_success = _last_sync_completed_at if _last_sync_completed_at is not None else _sync_started_at
+    if last_success is not None and not _history_check_running:
+        stale_for = time.monotonic() - last_success
         if stale_for > _STALE_SYNC_AFTER_SECONDS:
             raise HTTPException(
                 status_code=503,
-                detail=f"background sync stale for {stale_for:.0f}s (last success over {_STALE_SYNC_AFTER_SECONDS}s ago)",
+                detail=f"background sync stale for {stale_for:.0f}s (no success in the last {_STALE_SYNC_AFTER_SECONDS}s)",
             )
 
     return {"status": "ok"}
