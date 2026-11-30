@@ -79,6 +79,7 @@ charts and reports list the active projects.
 | `TOGGL_DAILY_TARGET_HOURS` | no | — | dashboard | Daily hours target shown on the Overview tab |
 | `TOGGL_WEEKLY_TARGETS` | no | `{}` | both | JSON map `{"project_id": hours}`, weekly per-project targets |
 | `TOGGL_YEARLY_GOALS` | no | `{}` | dashboard | JSON map `{"project_id": hours}`, annual goal tracking |
+| `TOGGL_IGNORED_TAGS` | no | `[]` | dashboard, alerts | JSON list of tag names to leave out of the Tags tab and the reports' "By tag" section; shell-style wildcards match whole families, e.g. `["from: *", "to: *"]`. Case is ignored |
 | `TOGGL_IGNORED_DESCRIPTIONS` | no | `[]` | all | JSON list of entry descriptions never to treat as recurring (see below) |
 | `TREND_ALERT_THRESHOLD` | no | `0.25` | alerts | Fractional change beyond which digest/report figures get a ↑/↓ marker (changes under 5% aren't shown) |
 | `TREND_ALERT_THRESHOLDS` | no | `{}` | alerts | JSON map `{"project_id": threshold}`, overrides the default per project |
@@ -187,6 +188,12 @@ shows the latest period's split in a donut. `/api/tags` returns the same data:
 granularity, shaped like `/api/data`'s project tables. An entry with several
 tags counts toward each of them, so a period's tags can add up to more than
 its hours.
+
+Tags an automation creates by the dozen, such as one per address a trip starts
+from, can be left out with `TOGGL_IGNORED_TAGS='["from: *", "to: *"]'`. They
+disappear from the Tags tab and the reports as if the entries didn't carry
+them, so an entry left with no other tag counts as "No tag". The archive keeps
+them.
 
 ## Keeping the archive in line with Toggl
 

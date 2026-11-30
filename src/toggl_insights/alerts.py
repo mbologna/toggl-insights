@@ -24,6 +24,7 @@ from toggl_insights.toggl import (
     TogglArchive,
     entry_day,
     format_duration,
+    ignored_tag_ids,
     local_today,
     local_tz,
     number_map_env,
@@ -257,10 +258,11 @@ def _tag_lines(
 ) -> list[str]:
     """Hours per tag in the period, against their average over the baseline
     periods: the _TOP_TAGS tags with the most hours, untagged time left out.
-    Empty when nothing in the period is tagged."""
-    names = {t["id"]: t["name"] for t in archive.get_tags()}
+    Empty when nothing in the period is tagged. TOGGL_IGNORED_TAGS are left out."""
+    tags = archive.get_tags()
+    names = {t["id"]: t["name"] for t in tags}
     rows = []
-    for tag_id, entries in archive.get_tag_entries().items():
+    for tag_id, entries in archive.get_tag_entries(ignored_tag_ids(tags)).items():
         hours = _hours_between(entries, *period)
         if tag_id == NO_TAG_ID or not hours:
             continue

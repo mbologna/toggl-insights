@@ -22,6 +22,7 @@ from toggl_insights.toggl import (
     TogglReportsClient,
     date_range_for_granularity,
     entry_day,
+    ignored_tag_ids,
     local_today,
     local_tz,
     match_descriptions,
@@ -345,13 +346,16 @@ def _build_tags_data() -> dict:
             "weekly": [...], "monthly": [...], "yearly": [...],
         }
 
-    Only tags with entries are listed, by name, untagged time last. An entry
+    Only tags with entries are listed, by name, untagged time last; the ones
+    TOGGL_IGNORED_TAGS names are left out, as if the entries didn't carry
+    them. An entry
     with several tags counts toward each, so a period's tags can add up to
     more than its hours.
     """
     archive = TogglArchive(_DB_PATH)
-    by_tag = archive.get_tag_entries()
-    tags = [t for t in archive.get_tags() if t["id"] in by_tag]
+    known_tags = archive.get_tags()
+    by_tag = archive.get_tag_entries(ignored_tag_ids(known_tags))
+    tags = [t for t in known_tags if t["id"] in by_tag]
     known = {t["id"] for t in tags}
     tags += [{"id": tag_id, "name": f"Tag {tag_id}"} for tag_id in by_tag if tag_id not in known | {NO_TAG_ID}]
     if NO_TAG_ID in by_tag:
