@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import toggl_insights.main as main
-from toggl_insights.toggl import TogglArchive, TogglReportsClient
+from toggl_insights.toggl import LAST_SYNC_KEY, NO_PROJECT_ID, SCHEMA_VERSION_KEY, TogglArchive, TogglReportsClient
 
 ROME = ZoneInfo("Europe/Rome")
 
@@ -26,6 +26,13 @@ def _entry(entry_id: int, start: str, description: str = "", duration: int = 60)
     }
 
 
+CATALOGS = {
+    "projects": [{"id": 1, "name": "Project A", "color": "#4A90D9", "active": True}],
+    "tags": [{"id": 7, "name": "Outdoors"}],
+    "clients": [],
+}
+
+
 class TestCheckHistoryIfDue:
     """Test main._check_history_if_due(), the daily full-history comparison with Toggl."""
 
@@ -38,9 +45,12 @@ class TestCheckHistoryIfDue:
         monkeypatch.setenv("ALERT_TIMEZONE", "Europe/Rome")
         archive = TogglArchive(db_path)
         archive.upsert(list(archived))
+        archive.set_meta(SCHEMA_VERSION_KEY, str(TogglArchive.SCHEMA_VERSION))
         fake_client = Mock()
         fake_client.fetch_window.return_value = (list(fetched), complete)
+        fake_client.get_catalogs.return_value = CATALOGS
         monkeypatch.setattr(main, "_get_client", lambda: fake_client)
+        monkeypatch.setattr(main, "_unresolved_catalog_ids", set())
         return archive, fake_client
 
     def test_first_check_starts_from_the_configured_date(self, tmp_path, monkeypatch):
@@ -115,28 +125,40 @@ class TestCheckHistoryIfDue:
         main._check_history_if_due(self.NOW)
         assert client.fetch_window.call_args.args[0] == "2010-01-01"
 
-    def test_missing_descriptions_are_filled_and_cleared(self, tmp_path, monkeypatch):
-        archived = [_entry(1, "2014-06-01T10:00:00Z"), _entry(2, "2020-06-01T10:00:00Z")]
-        archive, _ = self._setup(
-            tmp_path, monkeypatch, archived=archived, fetched=[_entry(2, "2020-06-01T10:00:00Z", "Yoga")]
+    def test_an_older_schema_refetches_the_whole_history_once(self, tmp_path, monkeypatch):
+        tagged = {**_entry(2, "2020-06-01T10:00:00Z", "Yoga"), "tag_ids": [7], "task_id": 9, "billable": True}
+        no_project = {**_entry(3, "2021-06-01T10:00:00Z", "Errands"), "project_id": None}
+        archive, client = self._setup(
+            tmp_path, monkeypatch, archived=[_entry(2, "2020-06-01T10:00:00Z", "Yoga")], fetched=[tagged, no_project]
         )
         archive.set_meta(main._BACKFILL_FROM_KEY, "2015-01-01")
         archive.set_meta(main._HISTORY_CHECKED_KEY, self.NOW.astimezone(main.UTC).isoformat())
-        with closing(sqlite3.connect(main._DB_PATH)) as conn, conn:
-            conn.execute("UPDATE time_entries SET description = NULL")
+        archive.set_meta(SCHEMA_VERSION_KEY, "1")
 
         main._check_history_if_due(self.NOW)
+        main._check_history_if_due(self.NOW + timedelta(hours=1))
 
-        assert archive.get_description_entries("Yoga") == [{"start": "2020-06-01T10:00:00Z", "duration": 60}]
-        # id 1 wasn't returned (deleted upstream): cleared so it can't retrigger this forever
-        assert not archive.has_missing_descriptions()
+        assert client.fetch_window.call_count == 1
+        assert client.fetch_window.call_args.args[0] == "2015-01-01"
+        assert archive.schema_version() == TogglArchive.SCHEMA_VERSION
+        rows = archive.rows_by_id()
+        assert rows[2][4:] == (9, 1, "[7]")
+        assert rows[3][0] == NO_PROJECT_ID
+        (check,) = archive.history_checks_since(self.NOW - timedelta(days=1))
+        assert (check["added"], check["updated"]) == (1, 1)
 
-    def test_keeps_missing_descriptions_when_fetch_returns_nothing(self, tmp_path, monkeypatch):
-        archive, _ = self._setup(tmp_path, monkeypatch, archived=[_entry(1, "2014-06-01T10:00:00Z")])
-        with closing(sqlite3.connect(main._DB_PATH)) as conn, conn:
-            conn.execute("UPDATE time_entries SET description = NULL")
+    def test_an_older_schema_is_kept_after_an_incomplete_fetch(self, tmp_path, monkeypatch):
+        archive, client = self._setup(tmp_path, monkeypatch, complete=False)
+        archive.set_meta(SCHEMA_VERSION_KEY, "1")
         main._check_history_if_due(self.NOW)
-        assert archive.has_missing_descriptions()
+        assert archive.schema_version() == 1
+        client.get_catalogs.assert_not_called()
+
+    def test_refreshes_the_catalogs(self, tmp_path, monkeypatch):
+        archive, client = self._setup(tmp_path, monkeypatch, fetched=[_entry(1, "2016-02-01T10:00:00Z")])
+        main._check_history_if_due(self.NOW)
+        client.get_catalogs.assert_called_once()
+        assert archive.get_tags() == [{"id": 7, "name": "Outdoors"}]
 
 
 def _archived(entry_id: int, day: str) -> dict:
@@ -153,7 +175,10 @@ class TestSyncArchiveOnce:
         archive.upsert(archived)
         fake_client = Mock()
         fake_client.fetch_window.return_value = (fetched, complete)
+        fake_client.get_catalogs.return_value = CATALOGS
         monkeypatch.setattr(main, "_get_client", lambda: fake_client)
+        monkeypatch.setattr(main, "_unresolved_catalog_ids", set())
+        self.client = fake_client
         with patch.object(main, "date_range_for_granularity", return_value=("2026-07-26", "2026-10-24")):
             main._sync_archive_once()
         with closing(sqlite3.connect(db_path)) as conn, conn:
@@ -189,6 +214,32 @@ class TestSyncArchiveOnce:
         self._sync(tmp_path, monkeypatch, [], [], complete=False)
         assert main._last_sync_completed_at is not None
 
+    def test_records_only_a_complete_sync(self, tmp_path, monkeypatch):
+        self._sync(tmp_path, monkeypatch, [], [], complete=False)
+        assert TogglArchive(main._DB_PATH).get_meta(LAST_SYNC_KEY) is None
+        self._sync(tmp_path, monkeypatch, [], [])
+        assert TogglArchive(main._DB_PATH).get_meta(LAST_SYNC_KEY) is not None
+
+    def test_names_new_projects_and_tags_within_the_hour(self, tmp_path, monkeypatch):
+        entry = {**_archived(1, "2026-10-01"), "project_id": 5, "tag_ids": [8]}
+        self._sync(tmp_path, monkeypatch, [], [entry])
+        self.client.get_catalogs.assert_called_once()
+        # Still unknown after that refresh (deleted in Toggl): not asked again every hour.
+        self.client.get_catalogs.reset_mock()
+        with patch.object(main, "date_range_for_granularity", return_value=("2026-07-26", "2026-10-24")):
+            main._sync_archive_once()
+        self.client.get_catalogs.assert_not_called()
+
+    def test_keeps_the_catalogs_when_their_fetch_fails(self, tmp_path, monkeypatch):
+        archive = TogglArchive(str(tmp_path / "toggl.db"))
+        archive.upsert_catalogs(CATALOGS)
+        monkeypatch.setattr(main, "_DB_PATH", archive.db_path)
+        fake_client = Mock()
+        fake_client.get_catalogs.return_value = None
+        monkeypatch.setattr(main, "_get_client", lambda: fake_client)
+        main._refresh_catalogs(archive, [], force=True)
+        assert archive.get_projects() == [{"id": 1, "name": "Project A", "color": "#4A90D9"}]
+
     def test_clears_the_cached_responses(self, tmp_path, monkeypatch):
         monkeypatch.setattr(main, "_responses", {"data": {"stale": True}})
         self._sync(tmp_path, monkeypatch, [], [])
@@ -208,15 +259,11 @@ def client(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def toggl_client(monkeypatch):
-    """A real TogglReportsClient with only its network-calling method stubbed,
-    so aggregate_by_period's real logic still runs against archived entries."""
+def toggl_client(client, monkeypatch):
+    """A real TogglReportsClient that is never asked to call Toggl, and the
+    archive's catalogs seeded with one project."""
+    TogglArchive(main._DB_PATH).upsert_catalogs(CATALOGS)
     fake = TogglReportsClient("fake-token", 123456)
-    monkeypatch.setattr(
-        fake,
-        "get_projects",
-        lambda: [{"id": 1, "name": "Project A", "color": "#4A90D9"}],
-    )
     monkeypatch.setattr(main, "_get_client", lambda: fake)
     return fake
 
@@ -276,6 +323,7 @@ class TestApiData:
         data = resp.json()
 
         assert data["projects"] == [{"id": 1, "name": "Project A", "color": "#4A90D9"}]
+        assert data["synced_at"] is None
         assert data["targets"] == {}
         assert data["yearly_goals"] == {}
         for granularity in main.GRANULARITIES:
@@ -284,6 +332,18 @@ class TestApiData:
 
         daily_row = next(row for row in data["daily"] if row["period"] == "2026-04-01")
         assert daily_row["1"] == 1.0
+
+    def test_no_project_time_and_archived_projects(self, client, toggl_client):
+        archive = TogglArchive(main._DB_PATH)
+        archive.upsert_catalogs({"projects": [{"id": 2, "name": "Old", "color": "", "active": False}]})
+        archive.upsert([{"id": 1, "project_id": None, "start": "2026-04-01T10:00:00Z", "stop": "x", "duration": 1800}])
+        archive.set_meta(LAST_SYNC_KEY, "2026-04-01T11:00:00+00:00")
+
+        data = client.get("/api/data").json()
+
+        assert [p["name"] for p in data["projects"]] == ["Project A", "No project"]
+        assert data["daily"] == [{"period": "2026-04-01", "1": 0.0, str(NO_PROJECT_ID): 0.5}]
+        assert data["synced_at"] == "2026-04-01T11:00:00+00:00"
 
     def test_cached_until_the_next_sync(self, client, toggl_client):
         archive = TogglArchive(main._DB_PATH)

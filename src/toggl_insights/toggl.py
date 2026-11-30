@@ -51,11 +51,11 @@ class TogglReportsClient:
     def __init__(self, api_token: str, workspace_id: int) -> None:
         self.api_token = api_token
         self.workspace_id = workspace_id
-        self._projects_cache: tuple[float, list[dict]] | None = None
 
     def _fetch_reports_page(self, start_date: str, end_date: str) -> tuple[list[dict], bool, bool]:
         """First page of the Reports API's detailed search, flattened to this
-        client's entry shape ({id, project_id, description, start, stop, duration}).
+        client's entry shape ({id, project_id, description, task_id, billable,
+        tag_ids, start, stop, duration}).
         Returns (entries, truncated, ok): truncated when more entries matched
         than one page holds; ok is False when the page could not be fetched
         (errors are logged, never raised).
@@ -79,14 +79,18 @@ class TogglReportsClient:
                 rows = response.json()
                 entries = []
                 for row in rows:
-                    project_id = row.get("project_id")
-                    description = row.get("description") or ""
+                    shared = {
+                        "project_id": row.get("project_id"),
+                        "description": row.get("description") or "",
+                        "task_id": row.get("task_id"),
+                        "billable": bool(row.get("billable")),
+                        "tag_ids": sorted(row.get("tag_ids") or []),
+                    }
                     for te in row.get("time_entries", []):
                         entries.append(
                             {
                                 "id": te["id"],
-                                "project_id": project_id,
-                                "description": description,
+                                **shared,
                                 "start": te["start"],
                                 "stop": te.get("stop"),
                                 "duration": te.get("seconds", 0),
@@ -161,26 +165,24 @@ class TogglReportsClient:
             chunk_start = chunk_end + timedelta(days=1)
         return list(by_id.values()), all_complete
 
-    def get_projects(self) -> list[dict]:
-        """Return all active projects, cached for 24 hours."""
-        now = time.monotonic()
-        if self._projects_cache is not None:
-            cached_at, projects = self._projects_cache
-            if now - cached_at < 86400:
-                return projects
-        try:
-            response = requests.get(
-                f"{BASE_URL}/me/projects",
-                auth=(self.api_token, "api_token"),
-                timeout=DEFAULT_TIMEOUT,
-            )
-            response.raise_for_status()
-            projects = [p for p in response.json() if p.get("active")]
-        except requests.exceptions.RequestException as exc:
-            logger.error("Failed to fetch Toggl projects: %s", exc)
-            projects = []
-        self._projects_cache = (now, projects)
-        return projects
+    def get_catalogs(self) -> dict[str, list[dict]] | None:
+        """This workspace's projects (archived ones too), tags and clients, or None
+        when any of them failed to load (logged), so the caller keeps what it has.
+        /me requests draw on the user's quota, not the workspace's."""
+        catalogs: dict[str, list[dict]] = {}
+        for name, params in (("projects", {"include_archived": "true"}), ("tags", {}), ("clients", {})):
+            try:
+                response = requests.get(
+                    f"{BASE_URL}/me/{name}", params=params, auth=(self.api_token, "api_token"), timeout=DEFAULT_TIMEOUT
+                )
+                response.raise_for_status()
+                items = response.json() or []
+            except requests.exceptions.RequestException as exc:
+                logger.error("Failed to fetch Toggl %s: %s", name, exc)
+                return None
+            # Clients name their workspace wid, projects and tags workspace_id.
+            catalogs[name] = [i for i in items if i.get("workspace_id", i.get("wid")) == self.workspace_id]
+        return catalogs
 
     def fetch_window(self, start_date: str, end_date: str) -> tuple[list[dict], bool]:
         """Every completed time entry in the date range (all projects), and whether
@@ -363,31 +365,55 @@ def _toggl_utc(value: datetime) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# Entries without a project are archived under this project_id.
+NO_PROJECT_ID = 0
+# meta keys: the archive's schema version (main runs a full history check
+# when it is older than TogglArchive.SCHEMA_VERSION), and when the last
+# complete sync with Toggl finished (UTC ISO).
+SCHEMA_VERSION_KEY = "schema_version"
+LAST_SYNC_KEY = "last_sync_at"
+
+
 def row_of(entry: dict) -> tuple:
-    """A fetched entry as the archive stores it: (project_id, start_iso, duration_secs, description)."""
-    return (entry["project_id"], entry["start"], max(entry.get("duration", 0), 0), entry.get("description") or "")
+    """A fetched entry as the archive stores it: (project_id, start_iso,
+    duration_secs, description, task_id, billable, tag_ids), with tag_ids as a
+    JSON list."""
+    return (
+        entry.get("project_id") or NO_PROJECT_ID,
+        entry["start"],
+        max(entry.get("duration", 0), 0),
+        entry.get("description") or "",
+        entry.get("task_id"),
+        int(bool(entry.get("billable"))),
+        json.dumps(sorted(entry.get("tag_ids") or [])),
+    )
 
 
 class TogglArchive:
-    """SQLite-backed archive that accumulates time entries across API refreshes.
+    """SQLite copy of the workspace's time entries, projects, tags and clients.
 
-    A one-time backfill (see main.py's _background_sync_loop) seeds it with
-    everything back to TOGGL_HISTORY_START_DATE via the Reports API; routine
-    hourly syncs then just upsert the latest 90-day window on top.
-
-    description is NULL only on rows archived before the column existed
-    (added via ALTER TABLE in __init__) — entries without a description are
-    stored as "". has_missing_descriptions() uses that to trigger a one-time
-    re-backfill that fills them in.
+    main.py's background thread keeps it in line with Toggl: an hourly sync of
+    the last 90 days and a daily check of the whole history. Columns added
+    since the first version are migrated in place in __init__; rows archived
+    before then get their values from the full history check that a schema
+    version bump triggers.
     """
+
+    SCHEMA_VERSION = 2
+    # Columns added after the first version, with their declarations.
+    _ADDED_COLUMNS = {
+        "description": "TEXT",
+        "task_id": "INTEGER",
+        "billable": "INTEGER NOT NULL DEFAULT 0",
+        "tag_ids": "TEXT NOT NULL DEFAULT '[]'",
+    }
 
     _SCHEMA = """
         CREATE TABLE IF NOT EXISTS time_entries (
             id              INTEGER PRIMARY KEY,
             project_id      INTEGER NOT NULL,
             start_iso       TEXT    NOT NULL,
-            duration_secs   INTEGER NOT NULL,
-            description     TEXT
+            duration_secs   INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_project ON time_entries (project_id);
         CREATE INDEX IF NOT EXISTS idx_day_project
@@ -404,6 +430,21 @@ class TogglArchive:
             removed     INTEGER NOT NULL DEFAULT 0,
             refused     INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS projects (
+            id          INTEGER PRIMARY KEY,
+            name        TEXT    NOT NULL,
+            color       TEXT    NOT NULL DEFAULT '',
+            active      INTEGER NOT NULL DEFAULT 1,
+            client_id   INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS tags (
+            id    INTEGER PRIMARY KEY,
+            name  TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS clients (
+            id    INTEGER PRIMARY KEY,
+            name  TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS alert_cooldowns (
             alert_type  TEXT    NOT NULL,
             project_id  INTEGER NOT NULL,
@@ -419,8 +460,9 @@ class TogglArchive:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(self._SCHEMA)
             columns = {row[1] for row in conn.execute("PRAGMA table_info(time_entries)")}
-            if "description" not in columns:
-                conn.execute("ALTER TABLE time_entries ADD COLUMN description TEXT")
+            for name, declaration in self._ADDED_COLUMNS.items():
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE time_entries ADD COLUMN {name} {declaration}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_description ON time_entries (description)")
 
     @contextmanager
@@ -431,29 +473,73 @@ class TogglArchive:
             yield conn
 
     def upsert(self, raw_entries: list[dict]) -> int:
-        """Upsert completed entries (all projects) into the archive.
+        """Upsert completed entries (with or without a project) into the archive.
 
         Returns the number of rows written.
         """
-        rows = [
-            (
-                e["id"],
-                e["project_id"],
-                e["start"],
-                max(e.get("duration", 0), 0),
-                e.get("description") or "",
-            )
-            for e in raw_entries
-            if e.get("project_id") and e.get("stop") and e.get("id")
-        ]
+        rows = [(e["id"], *row_of(e)) for e in raw_entries if e.get("stop") and e.get("id")]
         if not rows:
             return 0
         with self._connect() as conn:
             conn.executemany(
-                "INSERT OR REPLACE INTO time_entries (id, project_id, start_iso, duration_secs, description) VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR REPLACE INTO time_entries "
+                "(id, project_id, start_iso, duration_secs, description, task_id, billable, tag_ids) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
         return len(rows)
+
+    def upsert_catalogs(self, catalogs: dict[str, list[dict]]) -> None:
+        """Store get_catalogs()' projects, tags and clients. Nothing is ever
+        removed, so old entries keep their names."""
+        with self._connect() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO projects (id, name, color, active, client_id) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (p["id"], p.get("name") or "", p.get("color") or "", int(p.get("active", True)), p.get("client_id"))
+                    for p in catalogs.get("projects", [])
+                ],
+            )
+            for table in ("tags", "clients"):
+                conn.executemany(
+                    f"INSERT OR REPLACE INTO {table} (id, name) VALUES (?, ?)",  # nosec B608: a fixed table name
+                    [(item["id"], item.get("name") or "") for item in catalogs.get(table, [])],
+                )
+
+    def get_projects(self) -> list[dict]:
+        """Active projects ({id, name, color}) by name, then "No project" when
+        entries without one are archived."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, name, color FROM projects WHERE active ORDER BY name COLLATE NOCASE, id"
+            ).fetchall()
+            orphans = conn.execute(
+                "SELECT 1 FROM time_entries WHERE project_id = ? LIMIT 1", (NO_PROJECT_ID,)
+            ).fetchone()
+        projects = [dict(r) for r in rows]
+        if orphans:
+            projects.append({"id": NO_PROJECT_ID, "name": "No project", "color": ""})
+        return projects
+
+    def get_tags(self) -> list[dict]:
+        """Every known tag ({id, name}) by name."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(r) for r in conn.execute("SELECT id, name FROM tags ORDER BY name COLLATE NOCASE, id")]
+
+    def unknown_catalog_ids(self, entries: list[dict]) -> set[tuple[str, int]]:
+        """("project" | "tag", id) for each project or tag the entries use that the
+        archive has no name for. ("projects", 0) when it knows no project at all."""
+        with self._connect() as conn:
+            projects = {r[0] for r in conn.execute("SELECT id FROM projects")}
+            tags = {r[0] for r in conn.execute("SELECT id FROM tags")}
+        unknown = set() if projects else {("projects", 0)}
+        for e in entries:
+            if (e.get("project_id") or NO_PROJECT_ID) not in projects | {NO_PROJECT_ID}:
+                unknown.add(("project", e["project_id"]))
+            unknown |= {("tag", t) for t in e.get("tag_ids") or [] if t not in tags}
+        return unknown
 
     def get_entries(self, project_id: int) -> list[dict]:
         """Return all archived entries for a project in aggregate-compatible format."""
@@ -518,10 +604,13 @@ class TogglArchive:
         return cursor.rowcount
 
     def rows_by_id(self) -> dict[int, tuple]:
-        """Every archived entry as id -> (project_id, start_iso, duration_secs, description),
-        the same shape as row_of() gives a fetched entry, to tell what an upsert changes."""
+        """Every archived entry as id -> the tuple row_of() gives a fetched entry,
+        to tell what an upsert changes."""
         with self._connect() as conn:
-            rows = conn.execute("SELECT id, project_id, start_iso, duration_secs, description FROM time_entries")
+            rows = conn.execute(
+                "SELECT id, project_id, start_iso, duration_secs, description, task_id, billable, tag_ids "
+                "FROM time_entries"
+            )
             return {r[0]: tuple(r[1:]) for r in rows}
 
     def record_history_check(
@@ -558,22 +647,10 @@ class TogglArchive:
         with self._connect() as conn:
             conn.execute("UPDATE time_entries SET duration_secs = ? WHERE id = ?", (duration_secs, entry_id))
 
-    def has_missing_descriptions(self) -> bool:
-        """True if any row predates the description column and was never re-fetched."""
-        with self._connect() as conn:
-            row = conn.execute("SELECT 1 FROM time_entries WHERE description IS NULL LIMIT 1").fetchone()
-        return row is not None
-
-    def clear_missing_descriptions(self) -> int:
-        """Mark still-NULL descriptions as "" after a full re-backfill.
-
-        Rows that are still NULL at that point weren't returned by Toggl at all
-        (entries deleted upstream after being archived), so they'd otherwise
-        re-trigger the full re-backfill on every restart.
-        """
-        with self._connect() as conn:
-            cursor = conn.execute("UPDATE time_entries SET description = '' WHERE description IS NULL")
-        return cursor.rowcount
+    def schema_version(self) -> int:
+        """The version the last complete full history check filled the archive to
+        (1 before versions were recorded)."""
+        return int(self.get_meta(SCHEMA_VERSION_KEY) or 1)
 
     def is_on_cooldown(self, alert_type: str, project_id: int, cooldown_days: int) -> bool:
         """Return True if an alert of this type was sent for this project within cooldown_days."""

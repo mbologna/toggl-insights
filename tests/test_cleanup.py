@@ -274,6 +274,8 @@ class TestApplyAndRestore:
         assert writer.calls == [("create", 2), ("update", 1, 1800), ("create", 3)]
         restored = {(e["start"], e["duration"]) for e in archive.get_described_entries(since="2000-01-01")}
         assert restored == {(r["start"], r["duration"]) for r in rows}
+        recreated = [row for entry_id, row in archive.rows_by_id().items() if entry_id > 9000]
+        assert {row[-1] for row in recreated} == {"[3]"}  # tags came back with the entries
         with pytest.raises(SystemExit, match="already restored"):
             cleanup.restore("run1", writer, archive, log)
 

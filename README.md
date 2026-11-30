@@ -58,15 +58,21 @@ the workspace's hourly quota, which is small on the free plan. On a 402 the
 sync waits for the reset that the `X-Toggl-Quota-Resets-In` header announces.
 `toggl-cleanup` is the only part that writes to Toggl (see [Cleanup](#cleanup)).
 
-Projects are discovered dynamically from Toggl (`GET /me/projects`, cached 24h)
-— there's no hardcoded project list to maintain.
+Each archived entry keeps everything the Reports API returns about it:
+project, description, task, billable flag and tags. Entries without a project
+are kept too, and reported as "No project". The archive also stores the
+workspace's projects (archived ones included), tags and clients, from
+`/me/projects`, `/me/tags` and `/me/clients`. They are refreshed by each daily
+history check, and within the hour when an entry names a project or tag the
+archive doesn't know yet. There's no hardcoded project list to maintain. The
+charts and reports list the active projects.
 
 ## Environment variables
 
 | Variable | Required | Default | Used by | Purpose |
 |---|---|---|---|---|
-| `TOGGL_API_TOKEN` | yes | — | all | Toggl API token (Profile → API Token) |
-| `TOGGL_WORKSPACE_ID` | yes | — | all | Numeric Toggl workspace ID |
+| `TOGGL_API_TOKEN` | yes (dashboard, cleanup) | — | dashboard, cleanup | Toggl API token (Profile → API Token). The alerts don't call Toggl |
+| `TOGGL_WORKSPACE_ID` | yes (dashboard, cleanup) | — | dashboard, cleanup | Numeric Toggl workspace ID |
 | `APPRISE_URL` | yes (alerts, scheduled cleanup) | — | alerts, cleanup | Apprise notify endpoint. Several space-separated URLs are tried in order, each retried once, until one delivers |
 | `TOGGL_DB_PATH` | no | `/data/toggl.db` | all | SQLite archive path |
 | `TOGGL_HISTORY_START_DATE` | no | `2006-01-01` | dashboard | How far back the first full-history check reaches |
@@ -77,7 +83,8 @@ Projects are discovered dynamically from Toggl (`GET /me/projects`, cached 24h)
 | `TREND_ALERT_THRESHOLD` | no | `0.25` | alerts | Fractional change beyond which digest/report figures get a ↑/↓ marker (changes under 5% aren't shown) |
 | `TREND_ALERT_THRESHOLDS` | no | `{}` | alerts | JSON map `{"project_id": threshold}`, overrides the default per project |
 | `OVER_TARGET_THRESHOLD` | no | `0.5` | alerts | Fraction over `TOGGL_WEEKLY_TARGETS` that gets a ⚠ in the digest |
-| `ALERT_COOLDOWN_DAYS` | no | `5` | alerts | Minimum days between repeats of the lapsed-routine (per activity) and no-projects alerts |
+| `ALERT_COOLDOWN_DAYS` | no | `5` | alerts | Minimum days between repeats of the lapsed-routine (per activity) and stale-archive alerts |
+| `ALERT_STALE_HOURS` | no | `6` | alerts | Hours without a complete sync with Toggl after which the alerts say the archive is stale |
 | `ALERT_DRY_RUN` | no | — | alerts | Log alerts instead of sending them (cooldowns still update) |
 | `ALERT_TIMEZONE` | no | `UTC` | all | What "today" is, and the hour of the daily history check (03:00). Entry days and hours follow the offsets in Toggl's own timestamps, i.e. your Toggl profile's timezone |
 | `APPRISE_TIMEOUT` | no | `15` | alerts | Seconds each Apprise POST may wait to connect and for each read; generous for a cold cross-cluster Tailscale path between infrequent alert runs |
@@ -172,10 +179,6 @@ moves it. The response also carries the visit count and the mean, min and max.
 The endpoint returns 404 when nothing matches in the window, and 409 with the
 candidate list when the substring matches more than one description.
 
-The archive stores each entry's description (added as a column in an
-in-place migration). Rows archived before that have a `NULL` description,
-which makes the next history check run at once to fill them in.
-
 ## Keeping the archive in line with Toggl
 
 The hourly sync fetches the last 90 days: it adds new entries, updates edited
@@ -190,6 +193,13 @@ start from the archive's earliest entry, about 13 requests for two years of
 history. A restart doesn't repeat it on the same day. Every check is recorded,
 and the weekly cleanup message reports what the week's checks corrected (or
 that none completed).
+
+New columns are added to the archive in place. When a release stores more
+about each entry (the archive's schema version goes up), the next history
+check starts from `TOGGL_HISTORY_START_DATE` at once, so entries archived
+before get the new fields too.
+
+The dashboard shows when the last complete sync finished ("Data as of").
 
 Fetches never follow the Reports API's next-page cursor: it skips entries
 (page 2 of a 13-month range started five months after page 1 ended, checked
@@ -291,8 +301,9 @@ Repeats at most every `ALERT_COOLDOWN_DAYS` per activity while the gap lasts.
 If nothing at all has been tracked since the lapses began, it sends a single
 "is the dashboard sync stuck?" line instead.
 
-Any of these raising "Toggl returned no active projects" means the token,
-workspace ID or Toggl itself is broken.
+When no sync with Toggl has completed for `ALERT_STALE_HOURS`, each of these
+first sends "Toggl Insights: archive not synced". The usual causes are an
+expired token, a wrong workspace ID, a Toggl outage or a stopped dashboard.
 
 ## `/health`
 
