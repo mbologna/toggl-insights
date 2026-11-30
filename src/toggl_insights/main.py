@@ -1,6 +1,5 @@
 """Toggl Insights — dashboard and trend alert server."""
 
-import json
 import logging
 import os
 import threading
@@ -19,6 +18,7 @@ from toggl_insights.toggl import (
     TogglReportsClient,
     date_range_for_granularity,
     match_descriptions,
+    number_map_env,
     recurring_descriptions,
     row_of,
     session_stats,
@@ -249,34 +249,6 @@ def _start_background_sync() -> None:
     threading.Thread(target=_background_sync_loop, daemon=True, name="toggl-sync").start()
 
 
-def _load_targets() -> dict:
-    """Parse TOGGL_WEEKLY_TARGETS env var as JSON. Returns empty dict on missing/invalid."""
-    raw = os.environ.get("TOGGL_WEEKLY_TARGETS", "")
-    if not raw:
-        return {}
-    try:
-        targets = json.loads(raw)
-        if isinstance(targets, dict):
-            return {str(k): float(v) for k, v in targets.items()}
-    except json.JSONDecodeError, ValueError, TypeError:
-        logger.warning("Invalid TOGGL_WEEKLY_TARGETS value, ignoring.")
-    return {}
-
-
-def _load_yearly_goals() -> dict:
-    """Parse TOGGL_YEARLY_GOALS env var as JSON. Returns empty dict on missing/invalid."""
-    raw = os.environ.get("TOGGL_YEARLY_GOALS", "")
-    if not raw:
-        return {}
-    try:
-        goals = json.loads(raw)
-        if isinstance(goals, dict):
-            return {str(k): float(v) for k, v in goals.items()}
-    except json.JSONDecodeError, ValueError, TypeError:
-        logger.warning("Invalid TOGGL_YEARLY_GOALS value, ignoring.")
-    return {}
-
-
 def _build_api_data() -> dict:
     """Aggregate all projects from the archive.
 
@@ -303,8 +275,8 @@ def _build_api_data() -> dict:
 
     result: dict = {
         "projects": [{"id": p["id"], "name": p["name"], "color": p.get("color", "")} for p in projects],
-        "targets": _load_targets(),
-        "yearly_goals": _load_yearly_goals(),
+        "targets": number_map_env("TOGGL_WEEKLY_TARGETS"),
+        "yearly_goals": number_map_env("TOGGL_YEARLY_GOALS"),
     }
 
     for granularity in GRANULARITIES:

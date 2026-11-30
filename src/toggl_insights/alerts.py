@@ -7,12 +7,11 @@ Usage:
 """
 
 import calendar
-import json
 import logging
 import os
 import sys
 import urllib.parse
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from zoneinfo import ZoneInfo
 
 import apprise
@@ -24,6 +23,8 @@ from toggl_insights.toggl import (
     TogglArchive,
     TogglReportsClient,
     format_duration,
+    number_map_env,
+    parse_iso,
     recurring_descriptions,
     session_stats,
     sparkline,
@@ -39,21 +40,12 @@ _ALERT_TZ = ZoneInfo(os.environ.get("ALERT_TIMEZONE", "UTC"))
 
 def _entry_local_date(start_str: str) -> date:
     """Return the local date of a time entry start timestamp (respects ALERT_TIMEZONE)."""
-    if start_str.endswith("Z"):
-        start_str = start_str[:-1] + "+00:00"
-    return datetime.fromisoformat(start_str).astimezone(_ALERT_TZ).date()
-
-
-def _iso_week_start(iso_year: int, iso_week: int) -> date:
-    """Return the Monday of the given ISO week."""
-    jan4 = date(iso_year, 1, 4)
-    week1_monday = jan4 - timedelta(days=jan4.weekday())
-    return week1_monday + timedelta(weeks=iso_week - 1)
+    return parse_iso(start_str).astimezone(_ALERT_TZ).date()
 
 
 def _hours_for_week(entries: list[dict], iso_year: int, iso_week: int) -> float:
     """Sum hours for entries that fall within the given ISO week."""
-    week_start = _iso_week_start(iso_year, iso_week)
+    week_start = date.fromisocalendar(iso_year, iso_week, 1)
     week_end = week_start + timedelta(days=7)
     total = 0.0
     for entry in entries:
@@ -79,7 +71,7 @@ def _rolling_weekly_avg(entries: list[dict], today: date, weeks: int = 4) -> flo
     ref_year, ref_week = last_year, last_week
     for _ in range(weeks):
         week_hours.append(_hours_for_week(entries, ref_year, ref_week))
-        prev_monday = _iso_week_start(ref_year, ref_week) - timedelta(weeks=1)
+        prev_monday = date.fromisocalendar(ref_year, ref_week, 1) - timedelta(weeks=1)
         iso = prev_monday.isocalendar()
         ref_year, ref_week = iso.year, iso.week
     return sum(week_hours) / len(week_hours) if week_hours else 0.0
@@ -88,10 +80,7 @@ def _rolling_weekly_avg(entries: list[dict], today: date, weeks: int = 4) -> flo
 def _hours_for_month(entries: list[dict], year: int, month: int) -> float:
     """Sum hours for entries that fall within the given calendar month."""
     month_start = date(year, month, 1)
-    if month == 12:
-        month_end = date(year + 1, 1, 1)
-    else:
-        month_end = date(year, month + 1, 1)
+    month_end = date(*_shift_month(year, month, 1), 1)
     total = 0.0
     for entry in entries:
         entry_date = _entry_local_date(entry["start"])
@@ -112,20 +101,6 @@ def _rolling_monthly_avg(entries: list[dict], today: date, months: int = 3) -> f
             year -= 1
         month_hours.append(_hours_for_month(entries, year, month))
     return sum(month_hours) / len(month_hours) if month_hours else 0.0
-
-
-def _load_per_project_thresholds() -> dict[str, float]:
-    """Parse TREND_ALERT_THRESHOLDS env var as JSON map of project_id → threshold."""
-    raw = os.environ.get("TREND_ALERT_THRESHOLDS", "")
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-        if isinstance(data, dict):
-            return {str(k): float(v) for k, v in data.items()}
-    except json.JSONDecodeError, ValueError, TypeError:
-        logger.warning("Invalid TREND_ALERT_THRESHOLDS value, ignoring.")
-    return {}
 
 
 # Seconds the Apprise POST may wait to connect and for each read. Generous
@@ -313,20 +288,6 @@ def _recurring_entries(
 # ---------------------------------------------------------------------------
 
 
-def _load_weekly_targets() -> dict[str, float]:
-    """Parse TOGGL_WEEKLY_TARGETS env var as JSON map of project_id → target hours."""
-    raw = os.environ.get("TOGGL_WEEKLY_TARGETS", "")
-    if not raw:
-        return {}
-    try:
-        data = json.loads(raw)
-        if isinstance(data, dict):
-            return {str(k): float(v) for k, v in data.items()}
-    except json.JSONDecodeError, ValueError, TypeError:
-        logger.warning("Invalid TOGGL_WEEKLY_TARGETS value, ignoring.")
-    return {}
-
-
 def _target_suffix(hours: float, target: float, over_threshold: float) -> str:
     """Target marker for a digest line: ✓ when met, ⚠ when exceeded by more than over_threshold."""
     suffix = f" · target {target:.1f} h"
@@ -378,9 +339,9 @@ def run_weekly_digest() -> None:
         return
 
     last_year, last_week = _last_completed_iso_week(today)
-    week_start = _iso_week_start(last_year, last_week)
-    per_thresholds = _load_per_project_thresholds()
-    targets = _load_weekly_targets()
+    week_start = date.fromisocalendar(last_year, last_week, 1)
+    per_thresholds = number_map_env("TREND_ALERT_THRESHOLDS")
+    targets = number_map_env("TOGGL_WEEKLY_TARGETS")
 
     # (hours, 4-week avg before it, line)
     rows: list[tuple[float, float, str]] = []
@@ -477,7 +438,7 @@ def run_monthly_report() -> None:
         y, m = _shift_month(year, month, -back)
         ny, nm = _shift_month(y, m, 1)
         months.append((date(y, m, 1), date(ny, nm, 1)))
-    per_thresholds = _load_per_project_thresholds()
+    per_thresholds = number_map_env("TREND_ALERT_THRESHOLDS")
 
     # (hours, 3-mo avg before it, line, per-month hours)
     rows: list[tuple[float, float, str, list[float]]] = []

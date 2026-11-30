@@ -1,6 +1,7 @@
 """Unit tests for toggl_insights.main's archive sync, daily history check and HTTP endpoints."""
 
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
@@ -121,7 +122,7 @@ class TestCheckHistoryIfDue:
         )
         archive.set_meta(main._BACKFILL_FROM_KEY, "2015-01-01")
         archive.set_meta(main._HISTORY_CHECKED_KEY, self.NOW.astimezone(main.UTC).isoformat())
-        with sqlite3.connect(main._DB_PATH) as conn:
+        with closing(sqlite3.connect(main._DB_PATH)) as conn, conn:
             conn.execute("UPDATE time_entries SET description = NULL")
 
         main._check_history_if_due(self.NOW)
@@ -132,7 +133,7 @@ class TestCheckHistoryIfDue:
 
     def test_keeps_missing_descriptions_when_fetch_returns_nothing(self, tmp_path, monkeypatch):
         archive, _ = self._setup(tmp_path, monkeypatch, archived=[_entry(1, "2014-06-01T10:00:00Z")])
-        with sqlite3.connect(main._DB_PATH) as conn:
+        with closing(sqlite3.connect(main._DB_PATH)) as conn, conn:
             conn.execute("UPDATE time_entries SET description = NULL")
         main._check_history_if_due(self.NOW)
         assert archive.has_missing_descriptions()
@@ -155,7 +156,7 @@ class TestSyncArchiveOnce:
         monkeypatch.setattr(main, "_get_client", lambda: fake_client)
         with patch.object(main, "date_range_for_granularity", return_value=("2026-07-26", "2026-10-24")):
             main._sync_archive_once()
-        with sqlite3.connect(db_path) as conn:
+        with closing(sqlite3.connect(db_path)) as conn, conn:
             return sorted(r[0] for r in conn.execute("SELECT id FROM time_entries"))
 
     def test_removes_entries_deleted_in_toggl(self, tmp_path, monkeypatch):
