@@ -1,4 +1,12 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>mbologna/.github//renovate-config.json"]
+  "extends": ["github>mbologna/.github//renovate-config.json"],
+  "packageRules": [
+    {
+      "description": "Chart.js in templates/dashboard.html comes from cdnjs, whose API has no release dates, so the age gate would hold every update pending. No dated datasource can stand in: the html manager writes the datasource's digest into the integrity attribute, and npm (tarball integrity) or GitHub releases (commit SHA) would write the wrong one. The SRI hash still pins the exact file the PR reviewed.",
+      "matchDatasources": ["cdnjs"],
+      "matchDepNames": ["Chart.js"],
+      "minimumReleaseAgeBehaviour": "timestamp-optional"
+    }
+  ]
 }
