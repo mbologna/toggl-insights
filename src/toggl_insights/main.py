@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse
 
 from toggl_insights.toggl import (
     LAST_SYNC_KEY,
+    NO_TAG_ID,
     REPORT_ROUTINES,
     SCHEMA_VERSION_KEY,
     TogglArchive,
@@ -305,10 +306,8 @@ def _build_api_data() -> dict:
     Projects are the archive's active ones, plus "No project" (id 0) when
     entries without one exist.
     """
-    client = _get_client()
     archive = TogglArchive(_DB_PATH)
     projects = archive.get_projects()
-    project_ids = [p["id"] for p in projects]
 
     result: dict = {
         "projects": projects,
@@ -317,25 +316,47 @@ def _build_api_data() -> dict:
         "yearly_goals": number_map_env("TOGGL_YEARLY_GOALS"),
     }
 
-    entries_by_project = {pid: archive.get_entries(pid) for pid in project_ids}
+    result.update(_period_tables({p["id"]: archive.get_entries(p["id"]) for p in projects}))
+    return result
+
+
+def _period_tables(entries_by_id: dict[int, list[dict]]) -> dict[str, list[dict]]:
+    """Each granularity's rows {"period": ..., "<id>": hours, ...}, by period,
+    with 0.0 for an id that has nothing in a period."""
+    tables = {}
     for granularity in GRANULARITIES:
         periods: dict[str, dict] = {}
-        for pid, entries in entries_by_project.items():
-            for item in client.aggregate_by_period(entries, granularity):
-                key = item["period"]
-                if key not in periods:
-                    periods[key] = {"period": key}
-                periods[key][str(pid)] = item["hours"]
-
-        # Fill zeros for projects absent in a period
-        pid_strs = [str(pid) for pid in project_ids]
+        for series_id, entries in entries_by_id.items():
+            for item in TogglReportsClient.aggregate_by_period(entries, granularity):
+                periods.setdefault(item["period"], {"period": item["period"]})[str(series_id)] = item["hours"]
         for row in periods.values():
-            for pid_str in pid_strs:
-                row.setdefault(pid_str, 0.0)
+            for series_id in entries_by_id:
+                row.setdefault(str(series_id), 0.0)
+        tables[granularity] = sorted(periods.values(), key=lambda x: x["period"])
+    return tables
 
-        result[granularity] = sorted(periods.values(), key=lambda x: x["period"])
 
-    return result
+def _build_tags_data() -> dict:
+    """Hours per tag, shaped like _build_api_data's project tables:
+
+        {
+            "tags":  [{"id": 7, "name": "..."}, ..., {"id": 0, "name": "No tag"}],
+            "daily": [{"period": "2026-04-01", "7": 1.5, "0": 0.0, ...}, ...],
+            "weekly": [...], "monthly": [...], "yearly": [...],
+        }
+
+    Only tags with entries are listed, by name, untagged time last. An entry
+    with several tags counts toward each, so a period's tags can add up to
+    more than its hours.
+    """
+    archive = TogglArchive(_DB_PATH)
+    by_tag = archive.get_tag_entries()
+    tags = [t for t in archive.get_tags() if t["id"] in by_tag]
+    known = {t["id"] for t in tags}
+    tags += [{"id": tag_id, "name": f"Tag {tag_id}"} for tag_id in by_tag if tag_id not in known | {NO_TAG_ID}]
+    if NO_TAG_ID in by_tag:
+        tags.append({"id": NO_TAG_ID, "name": "No tag"})
+    return {"tags": tags, **_period_tables({t["id"]: by_tag[t["id"]] for t in tags})}
 
 
 def _cached(key: str, build: Callable[[], dict]) -> dict:
@@ -367,6 +388,11 @@ def health() -> dict:
 @app.get("/api/data")
 def api_data() -> dict:
     return _cached("data", _build_api_data)
+
+
+@app.get("/api/tags")
+def api_tags() -> dict:
+    return _cached("tags", _build_tags_data)
 
 
 @app.get("/api/heatmap")

@@ -355,6 +355,39 @@ class TestApiData:
         assert client.get("/api/data").json()["daily"] != []
 
 
+class TestApiTags:
+    def test_hours_per_tag(self, client):
+        archive = TogglArchive(main._DB_PATH)
+        archive.upsert_catalogs(
+            {"tags": [{"id": 5, "name": "Outdoors"}, {"id": 6, "name": "Admin"}, {"id": 7, "name": "Unused"}]}
+        )
+        base = {"project_id": 1, "stop": "x", "duration": 3600}
+        archive.upsert(
+            [
+                {**base, "id": 1, "start": "2026-04-01T10:00:00Z", "tag_ids": [5, 6]},
+                {**base, "id": 2, "start": "2026-04-02T10:00:00Z", "tag_ids": [8]},
+                {**base, "id": 3, "start": "2026-04-02T12:00:00Z"},
+            ]
+        )
+
+        data = client.get("/api/tags").json()
+
+        assert data["tags"] == [
+            {"id": 6, "name": "Admin"},
+            {"id": 5, "name": "Outdoors"},
+            {"id": 8, "name": "Tag 8"},
+            {"id": 0, "name": "No tag"},
+        ]
+        assert data["daily"] == [
+            {"period": "2026-04-01", "6": 1.0, "5": 1.0, "8": 0.0, "0": 0.0},
+            {"period": "2026-04-02", "6": 0.0, "5": 0.0, "8": 1.0, "0": 1.0},
+        ]
+        assert data["yearly"] == [{"period": "2026", "6": 1.0, "5": 1.0, "8": 1.0, "0": 1.0}]
+
+    def test_empty_archive(self, client):
+        assert client.get("/api/tags").json() == {"tags": [], **{g: [] for g in main.GRANULARITIES}}
+
+
 class TestApiHeatmap:
     def test_shape(self, client):
         archive = TogglArchive(main._DB_PATH)

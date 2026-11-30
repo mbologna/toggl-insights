@@ -6,8 +6,8 @@ A time-tracking dashboard and alerts for [Toggl Track](https://track.toggl.com),
 built on its Reports API. Toggl's APIs return only recent history on demand, so
 the app keeps its own SQLite archive of every time entry. One
 FastAPI app serves a single-page dashboard: daily, weekly, monthly and yearly
-charts, year-over-year comparison, a GitHub-style activity heatmap, hour-of-day
-patterns, weekly targets and annual goals. Scheduled entrypoints send weekly and
+charts, year-over-year comparison, hours per tag, a GitHub-style activity
+heatmap, hour-of-day patterns, weekly targets and annual goals. Scheduled entrypoints send weekly and
 monthly reports, and a nudge when a habit lapses, through [Apprise](https://github.com/caronc/apprise).
 
 ![The Patterns tab: hours per weekday by project, and a time-of-day heatmap](docs/screenshot.png)
@@ -39,8 +39,8 @@ monthly reports, and a nudge when a habit lapses, through [Apprise](https://gith
    │    a daily full-history      │   │  - weekly digest             │
    │    check against Toggl)      │   │  - monthly report            │
    │  - /api/data, /api/heatmap,  │   │  - session-gap nudge         │
-   │    /api/hours, /api/sessions │   └───────────────┬──────────────┘
-   │    and /health               │                   │
+   │    /api/hours, /api/sessions,│   └───────────────┬──────────────┘
+   │    /api/tags and /health     │                   │
    │  - serves the dashboard      │                   │
    └──────────────────────────────┘                   │
                                                       │
@@ -178,6 +178,15 @@ default 4). The median is used because one short or forgotten-timer day barely
 moves it. The response also carries the visit count and the mean, min and max.
 The endpoint returns 404 when nothing matches in the window, and 409 with the
 candidate list when the substring matches more than one description.
+
+## Tags
+
+The dashboard's Tags tab charts hours per tag by day, week, month or year, and
+shows the latest period's split in a donut. `/api/tags` returns the same data:
+`tags`, by name, with untagged time last as "No tag" (id 0), and one table per
+granularity, shaped like `/api/data`'s project tables. An entry with several
+tags counts toward each of them, so a period's tags can add up to more than
+its hours.
 
 ## Keeping the archive in line with Toggl
 

@@ -285,6 +285,7 @@
       <button class="tab-btn" onclick="switchTab('yoy')">Year-over-Year</button>
       <button class="tab-btn" onclick="switchTab('cumulative')">Cumulative</button>
       <button class="tab-btn" onclick="switchTab('patterns')">Patterns</button>
+      <button class="tab-btn" onclick="switchTab('tags')">Tags</button>
       <button class="tab-btn" onclick="switchTab('goals')">Goals</button>
       <button class="tab-btn" onclick="switchTab('heatmap')">Heatmap</button>
     </div>
@@ -371,6 +372,28 @@
       </div>
     </div>
 
+    <div id="tags" class="tab-panel">
+      <div class="chart-card">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem;flex-wrap:wrap;gap:0.5rem">
+          <div class="legend" id="legend-tags" style="margin:0"></div>
+          <div style="display:flex;gap:0.4rem">
+            <button class="refresh-btn" id="tag-btn-daily" onclick="setTagGran('daily')">Daily</button>
+            <button class="refresh-btn btn-active" id="tag-btn-weekly" onclick="setTagGran('weekly')">Weekly</button>
+            <button class="refresh-btn" id="tag-btn-monthly" onclick="setTagGran('monthly')">Monthly</button>
+            <button class="refresh-btn" id="tag-btn-yearly" onclick="setTagGran('yearly')">Yearly</button>
+          </div>
+        </div>
+        <div class="chart-wrapper"><canvas id="chart-tags"></canvas></div>
+        <p style="font-size:0.78rem;color:#60677f;margin-top:0.5rem">
+          An entry with several tags counts toward each of them.
+        </p>
+      </div>
+      <div class="donut-card">
+        <h3 id="donut-title-tags">Distribution</h3>
+        <div class="donut-wrapper"><canvas id="donut-tags"></canvas></div>
+      </div>
+    </div>
+
     <div id="cumulative" class="tab-panel">
       <div class="chart-card">
         <div class="legend" id="legend-cumulative"></div>
@@ -429,6 +452,10 @@
     let activeTab = 'overview';
     let _projects = [];   // [{id, name, color}]
     let _hidden = {};     // {id: bool}
+    let _tags = [];       // [{id, name, color}]
+    let _hiddenTags = {}; // {id: bool}
+    let _tagData = null;  // /api/tags
+    let _tagGran = 'weekly';
     let _targets = {};    // {pid_str: float}
     let _rawData = null;
     let _heatmapDays = [];
@@ -561,6 +588,7 @@
       buildPatterns(patternRows);
       buildPatternStats(patternRows);
 
+      buildTags();
       buildGoals(_rawData);
       buildYoY(_rawData);
       buildOverview(_rawData, _heatmapDays);
@@ -593,15 +621,15 @@
       });
     }
 
-    function _saveHidden() {
+    function _saveHidden(key = 'toggl_hidden_projects', hidden = _hidden) {
       const toSave = {};
-      Object.entries(_hidden).forEach(([k, v]) => { if (v) toSave[k] = true; });
-      localStorage.setItem('toggl_hidden_projects', JSON.stringify(toSave));
+      Object.entries(hidden).forEach(([k, v]) => { if (v) toSave[k] = true; });
+      localStorage.setItem(key, JSON.stringify(toSave));
     }
 
-    function _loadHidden() {
+    function _loadHidden(key = 'toggl_hidden_projects') {
       try {
-        const raw = localStorage.getItem('toggl_hidden_projects');
+        const raw = localStorage.getItem(key);
         if (!raw) return {};
         const obj = JSON.parse(raw);
         if (typeof obj === 'object' && obj !== null) return obj;
@@ -609,10 +637,11 @@
       return {};
     }
 
-    function buildLegend(granularity) {
-      const el = document.getElementById(`legend-${granularity}`);
-      el.innerHTML = _projects.map(p => `
-        <span class="legend-item" data-id="${p.id}" onclick="toggleProject(${p.id})">
+    // Projects by default; the Tags tab passes its own series, toggle and hidden map.
+    function buildLegend(key, { series = _projects, toggle = 'toggleProject', hidden = _hidden, idAttr = 'data-id' } = {}) {
+      const el = document.getElementById(`legend-${key}`);
+      el.innerHTML = series.map(p => `
+        <span class="legend-item${hidden[p.id] ? ' hidden' : ''}" ${idAttr}="${p.id}" onclick="${toggle}(${p.id})">
           <span class="legend-dot" style="background:${_escHtml(p.color)}"></span>${_escHtml(p.name)}
         </span>`).join('');
     }
@@ -838,13 +867,80 @@
     };
     Chart.register(centerTextPlugin);
 
-    function buildDonut(granularity, rows) {
+    // ---- Tags tab ----
+    function setTagGran(gran) {
+      _tagGran = gran;
+      GRANULARITIES.forEach(g => document.getElementById(`tag-btn-${g}`).classList.toggle('btn-active', g === gran));
+      buildTags();
+    }
+
+    function toggleTag(id) {
+      _hiddenTags[id] = !_hiddenTags[id];
+      _saveHidden('toggl_hidden_tags', _hiddenTags);
+      buildTags();
+    }
+
+    function buildTags() {
+      if (!_tagData) return;
+      if (_tags.length === 0) {
+        document.getElementById('legend-tags').innerHTML =
+          '<span style="color:#60677f;font-size:0.85rem">No tagged entries yet.</span>';
+        return;
+      }
+      const rows = filterRows(_tagData[_tagGran] || [], _tagGran);
+      buildLegend('tags', { series: _tags, toggle: 'toggleTag', hidden: _hiddenTags, idAttr: 'data-tag-id' });
+      const visible = _tags.filter(t => !_hiddenTags[t.id]);
+
+      if (charts.tags) charts.tags.destroy();
+      charts.tags = new Chart(document.getElementById('chart-tags').getContext('2d'), {
+        type: 'bar',
+        data: {
+          labels: rows.map(r => r.period),
+          datasets: visible.map(t => ({
+            label: t.name,
+            data: rows.map(r => r[String(t.id)] ?? 0),
+            backgroundColor: t.color,
+            borderWidth: 0,
+          })),
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          interaction: { mode: 'index', intersect: false },
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              backgroundColor: '#1a1d2b',
+              borderColor: '#2e3350',
+              borderWidth: 1,
+              titleColor: '#a0a8c0',
+              bodyColor: '#e0e0e0',
+              filter: item => item.parsed.y > 0,
+              callbacks: { label: ctx => ` ${ctx.dataset.label}: ${ctx.parsed.y.toFixed(2)}h` },
+            },
+          },
+          scales: {
+            x: { stacked: true, grid: { color: '#1e2130' }, ticks: { color: '#60677f', maxTicksLimit: 12, maxRotation: 45 } },
+            y: {
+              stacked: true,
+              beginAtZero: true,
+              grid: { color: '#1e2130' },
+              ticks: { color: '#60677f', callback: v => v + 'h' },
+            },
+          },
+        },
+      });
+      buildDonut('tags', rows, visible);
+    }
+
+    function buildDonut(granularity, rows, series = _projects) {
+      if (donuts[granularity]) { donuts[granularity].destroy(); delete donuts[granularity]; }
       if (!rows || rows.length === 0) return;
       const last = rows[rows.length - 1];
       const period = last.period;
 
-      // Only projects with hours > 0
-      const visible = _projects.filter(p => (last[String(p.id)] ?? 0) > 0);
+      // Only series with hours > 0
+      const visible = series.filter(p => (last[String(p.id)] ?? 0) > 0);
       if (visible.length === 0) return;
 
       const labels = visible.map(p => p.name);
@@ -856,7 +952,6 @@
         `Distribution — ${period}`;
 
       const canvas = document.getElementById(`donut-${granularity}`);
-      if (donuts[granularity]) donuts[granularity].destroy();
 
       donuts[granularity] = new Chart(canvas.getContext('2d'), {
         type: 'doughnut',
@@ -1625,11 +1720,12 @@
       errorBanner.style.display = 'none';
 
       try {
-        const [dataResp, heatmapResp, hoursResp, sessionsResp] = await Promise.all([
+        const [dataResp, heatmapResp, hoursResp, sessionsResp, tagsResp] = await Promise.all([
           fetch('/api/data'),
           fetch('/api/heatmap'),
           fetch('/api/hours'),
           fetch('/api/sessions'),
+          fetch('/api/tags'),
         ]);
         if (!dataResp.ok) throw new Error(`HTTP ${dataResp.status}`);
         const data = await dataResp.json();
@@ -1640,6 +1736,11 @@
         _targets = data.targets || {};
 
         _hidden = _loadHidden();
+        _hiddenTags = _loadHidden('toggl_hidden_tags');
+        _tagData = tagsResp.ok ? await tagsResp.json() : null;
+        _tags = ((_tagData && _tagData.tags) || []).map((t, i) => ({
+          ...t, color: t.id === 0 ? '#60677f' : PALETTE[i % PALETTE.length],
+        }));
         _projects = (data.projects || []).map((p, i) => ({
           ...p, color: p.color || PALETTE[i % PALETTE.length],
         }));
