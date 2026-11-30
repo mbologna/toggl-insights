@@ -212,7 +212,8 @@ class TogglReportsClient:
             return entry_date.strftime("%Y")
         raise ValueError(f"Unknown granularity: {granularity!r}")
 
-    def aggregate_by_period(self, entries: list[dict], granularity: str) -> list[dict]:
+    @staticmethod
+    def aggregate_by_period(entries: list[dict], granularity: str) -> list[dict]:
         """Aggregate entries into period buckets.
 
         Args:
@@ -225,8 +226,8 @@ class TogglReportsClient:
         buckets: dict[str, float] = {}
         for entry in entries:
             entry_date = entry_day(entry)
-            period = self._period_key(entry_date, granularity)
-            buckets[period] = buckets.get(period, 0.0) + self._entry_hours(entry)
+            period = TogglReportsClient._period_key(entry_date, granularity)
+            buckets[period] = buckets.get(period, 0.0) + TogglReportsClient._entry_hours(entry)
 
         return [{"period": p, "hours": round(h, 4)} for p, h in sorted(buckets.items())]
 
@@ -365,8 +366,10 @@ def _toggl_utc(value: datetime) -> str:
     return value.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-# Entries without a project are archived under this project_id.
+# Entries without a project are archived under this project_id; untagged
+# ones are grouped under NO_TAG_ID.
 NO_PROJECT_ID = 0
+NO_TAG_ID = 0
 # meta keys: the archive's schema version (main runs a full history check
 # when it is older than TogglArchive.SCHEMA_VERSION), and when the last
 # complete sync with Toggl finished (UTC ISO).
@@ -550,6 +553,20 @@ class TogglArchive:
                 (project_id,),
             ).fetchall()
         return [{"start": r["start_iso"], "duration": r["duration_secs"]} for r in rows]
+
+    def get_tag_entries(self) -> dict[int, list[dict]]:
+        """Archived entries ({start, duration}) by tag id, untagged ones under
+        NO_TAG_ID. An entry with several tags is listed under each."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT COALESCE(t.value, ?), e.start_iso, e.duration_secs "
+                "FROM time_entries e LEFT JOIN json_each(e.tag_ids) t ORDER BY e.start_iso",
+                (NO_TAG_ID,),
+            ).fetchall()
+        by_tag: dict[int, list[dict]] = {}
+        for tag_id, start, duration in rows:
+            by_tag.setdefault(tag_id, []).append({"start": start, "duration": duration})
+        return by_tag
 
     def get_description_entries(self, description: str) -> list[dict]:
         """Return all archived entries (any project) whose description matches exactly."""

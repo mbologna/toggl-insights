@@ -539,6 +539,8 @@ def _run_entrypoint(
     last_entry: str | None = None,
     on_cooldown: bool = False,
     targets: dict[str, float] | None = None,
+    tags: list[dict] | None = None,
+    tag_entries: dict[int, list[dict]] | None = None,
 ) -> tuple[list[tuple[str, list[str]]], MagicMock]:
     """Run an entrypoint against a mocked archive and Apprise; return (sent, archive)."""
     monkeypatch.delenv("TOGGL_API_TOKEN", raising=False)
@@ -553,6 +555,8 @@ def _run_entrypoint(
     mock_archive.get_described_entries.side_effect = lambda since: [e for e in (described or []) if e["start"] >= since]
     mock_archive.get_last_entry_time.return_value = last_entry
     mock_archive.is_on_cooldown.return_value = on_cooldown
+    mock_archive.get_tags.return_value = tags or []
+    mock_archive.get_tag_entries.return_value = tag_entries or {}
 
     sent: list[tuple[str, list[str]]] = []
     with (
@@ -629,6 +633,34 @@ class TestWeeklyDigestFormat:
         assert "Total: 12.0 h  -11%" in lines
         assert lines[-1] == "% vs average of the previous 4 weeks"
 
+    def test_by_tag_section(self, monkeypatch):
+        projects = [{"id": 1, "name": "Fitness"}]
+        tag_entries = {
+            5: self._weekly(7200, 3600),  # 2.0 h, usually 1.0 h
+            6: self._weekly(0, 3600),  # nothing this week: left out
+            9: self._weekly(1800, 0),  # a tag without a name in the archive
+            0: self._weekly(36000, 0),  # untagged: left out
+        }
+        sent, _ = _run_entrypoint(
+            monkeypatch,
+            run_weekly_digest,
+            self._TODAY,
+            projects,
+            {1: self._weekly(7200, 7200)},
+            tags=[{"id": 5, "name": "Outdoors"}, {"id": 6, "name": "Screen"}],
+            tag_entries=tag_entries,
+        )
+        lines = sent[0][1]
+        start = lines.index("By tag:")
+        assert lines[start + 1 : start + 3] == ["• Outdoors: 2.0 h  +100% ↑", "• Tag 9: 0.5 h  new"]
+        assert lines[start + 3] == ""
+
+    def test_no_by_tag_section_without_tags(self, monkeypatch):
+        sent, _ = _run_entrypoint(
+            monkeypatch, run_weekly_digest, self._TODAY, [{"id": 1, "name": "Fitness"}], {1: self._weekly(7200, 7200)}
+        )
+        assert "By tag:" not in sent[0][1]
+
     def test_target_markers(self, monkeypatch):
         projects = [{"id": 1, "name": "Met"}, {"id": 2, "name": "Missed"}, {"id": 3, "name": "Over"}]
         entries = {1: self._weekly(18000, 18000), 2: self._weekly(3600, 3600), 3: self._weekly(36000, 36000)}
@@ -700,6 +732,20 @@ class TestRunMonthlyReport:
         projects = [{"id": 1, "name": "Fitness"}]
         sent, _ = _run_entrypoint(monkeypatch, run_monthly_report, self._TODAY, projects, {1: []})
         assert sent == []
+
+    def test_by_tag_section_vs_the_three_months_before(self, monkeypatch):
+        hours = [_entry(f"2026-{m:02d}-15T10:00:00Z", 7200) for m in (3, 4, 5)] + [_entry("2026-06-15T10:00:00Z", 3600)]
+        sent, _ = _run_entrypoint(
+            monkeypatch,
+            run_monthly_report,
+            self._TODAY,
+            [{"id": 1, "name": "Fitness"}],
+            {1: hours},
+            tags=[{"id": 5, "name": "Outdoors"}],
+            tag_entries={5: hours},
+        )
+        lines = sent[0][1]
+        assert lines[lines.index("By tag:") + 1] == "• Outdoors: 1.0 h  -50% ↓"
 
     def test_checks_the_archive_is_fresh(self, monkeypatch):
         with patch("toggl_insights.alerts._alert_if_stale") as mock_meta_alert:

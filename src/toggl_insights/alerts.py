@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from toggl_insights.toggl import (
     CURRENT_ROUTINE,
     LAST_SYNC_KEY,
+    NO_TAG_ID,
     REPORT_ROUTINES,
     TogglArchive,
     entry_day,
@@ -38,17 +39,15 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 
+def _hours_between(entries: list[dict], start: date, end: date) -> float:
+    """Hours of the entries that started on days start..end (end excluded)."""
+    return round(sum(max(e.get("duration", 0), 0) for e in entries if start <= entry_day(e) < end) / 3600, 4)
+
+
 def _hours_for_week(entries: list[dict], iso_year: int, iso_week: int) -> float:
     """Sum hours for entries that fall within the given ISO week."""
     week_start = date.fromisocalendar(iso_year, iso_week, 1)
-    week_end = week_start + timedelta(days=7)
-    total = 0.0
-    for entry in entries:
-        entry_date = entry_day(entry)
-        duration = max(entry.get("duration", 0), 0)
-        if week_start <= entry_date < week_end:
-            total += duration / 3600.0
-    return round(total, 4)
+    return _hours_between(entries, week_start, week_start + timedelta(days=7))
 
 
 def _last_completed_iso_week(today: date) -> tuple[int, int]:
@@ -74,15 +73,7 @@ def _rolling_weekly_avg(entries: list[dict], today: date, weeks: int = 4) -> flo
 
 def _hours_for_month(entries: list[dict], year: int, month: int) -> float:
     """Sum hours for entries that fall within the given calendar month."""
-    month_start = date(year, month, 1)
-    month_end = date(*_shift_month(year, month, 1), 1)
-    total = 0.0
-    for entry in entries:
-        entry_date = entry_day(entry)
-        duration = max(entry.get("duration", 0), 0)
-        if month_start <= entry_date < month_end:
-            total += duration / 3600.0
-    return round(total, 4)
+    return _hours_between(entries, date(year, month, 1), date(*_shift_month(year, month, 1), 1))
 
 
 def _rolling_monthly_avg(entries: list[dict], today: date, months: int = 3) -> float:
@@ -257,6 +248,28 @@ def _per_week(count: int, start: date, end: date) -> float:
     return count / ((end - start).days / 7)
 
 
+# Most tags a report lists, by hours.
+_TOP_TAGS = 8
+
+
+def _tag_lines(
+    archive: TogglArchive, period: tuple[date, date], baseline: list[tuple[date, date]], threshold: float
+) -> list[str]:
+    """Hours per tag in the period, against their average over the baseline
+    periods: the _TOP_TAGS tags with the most hours, untagged time left out.
+    Empty when nothing in the period is tagged."""
+    names = {t["id"]: t["name"] for t in archive.get_tags()}
+    rows = []
+    for tag_id, entries in archive.get_tag_entries().items():
+        hours = _hours_between(entries, *period)
+        if tag_id == NO_TAG_ID or not hours:
+            continue
+        avg = sum(_hours_between(entries, start, end) for start, end in baseline) / len(baseline)
+        rows.append((hours, names.get(tag_id, f"Tag {tag_id}"), avg))
+    rows.sort(key=lambda r: (-r[0], r[1]))
+    return [_join(f"• {name}: {hours:.1f} h", _change(hours, avg, threshold)) for hours, name, avg in rows[:_TOP_TAGS]]
+
+
 def _recurring_entries(
     archive: TogglArchive, today: date, windows: tuple[tuple[int, int], ...], since: date
 ) -> dict[str, list[dict]]:
@@ -357,8 +370,13 @@ def run_weekly_digest() -> None:
     lines = [r[2] for r in rows]
     lines.append(_join(f"Total: {total:.1f} h", _change(total, sum(r[1] for r in rows), threshold)))
 
-    # Detected as of the reported week, so the week's own entries don't decide it.
     week_end = week_start + timedelta(days=7)
+    prior_weeks = [(week_start - timedelta(weeks=k), week_start - timedelta(weeks=k - 1)) for k in range(1, 5)]
+    tag_lines = _tag_lines(archive, (week_start, week_end), prior_weeks, threshold)
+    if tag_lines:
+        lines += ["", "By tag:", *tag_lines]
+
+    # Detected as of the reported week, so the week's own entries don't decide it.
     recurring = _recurring_entries(
         archive, week_end - timedelta(days=1), REPORT_ROUTINES, since=week_end - timedelta(weeks=26)
     )
@@ -449,6 +467,10 @@ def run_monthly_report() -> None:
     lines = [r[2] for r in rows]
     totals = [sum(r[3][i] for r in rows) for i in range(_SPARK_MONTHS)]
     lines.append(_join(f"Total: {total:.1f} h", _change(total, sum(r[1] for r in rows), threshold), sparkline(totals)))
+
+    tag_lines = _tag_lines(archive, months[-1], months[-4:-1], threshold)
+    if tag_lines:
+        lines += ["", "By tag:", *tag_lines]
 
     month_end = months[-1][1]
     recurring = _recurring_entries(archive, month_end - timedelta(days=1), REPORT_ROUTINES, since=months[0][0])

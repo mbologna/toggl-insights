@@ -6,8 +6,8 @@ A time-tracking dashboard and alerts for [Toggl Track](https://track.toggl.com),
 built on its Reports API. Toggl's APIs return only recent history on demand, so
 the app keeps its own SQLite archive of every time entry. One
 FastAPI app serves a single-page dashboard: daily, weekly, monthly and yearly
-charts, year-over-year comparison, a GitHub-style activity heatmap, hour-of-day
-patterns, weekly targets and annual goals. Scheduled entrypoints send weekly and
+charts, year-over-year comparison, hours per tag, a GitHub-style activity
+heatmap, hour-of-day patterns, weekly targets and annual goals. Scheduled entrypoints send weekly and
 monthly reports, and a nudge when a habit lapses, through [Apprise](https://github.com/caronc/apprise).
 
 ![The Patterns tab: hours per weekday by project, and a time-of-day heatmap](docs/screenshot.png)
@@ -39,8 +39,8 @@ monthly reports, and a nudge when a habit lapses, through [Apprise](https://gith
    │    a daily full-history      │   │  - weekly digest             │
    │    check against Toggl)      │   │  - monthly report            │
    │  - /api/data, /api/heatmap,  │   │  - session-gap nudge         │
-   │    /api/hours, /api/sessions │   └───────────────┬──────────────┘
-   │    and /health               │                   │
+   │    /api/hours, /api/sessions,│   └───────────────┬──────────────┘
+   │    /api/tags and /health     │                   │
    │  - serves the dashboard      │                   │
    └──────────────────────────────┘                   │
                                                       │
@@ -179,6 +179,15 @@ moves it. The response also carries the visit count and the mean, min and max.
 The endpoint returns 404 when nothing matches in the window, and 409 with the
 candidate list when the substring matches more than one description.
 
+## Tags
+
+The dashboard's Tags tab charts hours per tag by day, week, month or year, and
+shows the latest period's split in a donut. `/api/tags` returns the same data:
+`tags`, by name, with untagged time last as "No tag" (id 0), and one table per
+granularity, shaped like `/api/data`'s project tables. An entry with several
+tags counts toward each of them, so a period's tags can add up to more than
+its hours.
+
 ## Keeping the archive in line with Toggl
 
 The hourly sync fetches the last 90 days: it adds new entries, updates edited
@@ -273,6 +282,11 @@ Recurring:
 
 Projects with a `TOGGL_WEEKLY_TARGETS` entry get `· target 5.0 h` with ✓ when
 met, or ⚠ when over by more than `OVER_TARGET_THRESHOLD`.
+
+Both reports also get a "By tag:" section, before "Recurring:", when anything
+in the period is tagged. It lists the 8 tags with the most hours, compared with
+the same baseline as the projects. Untagged time is left out. An entry with
+several tags counts toward each of them.
 
 **Monthly report** (`--monthly`, on the 1st) — the last completed month, with
 a 6-month sparkline per project and per recurring activity (its weekly rate):
