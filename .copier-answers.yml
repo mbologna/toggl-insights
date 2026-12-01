@@ -7,7 +7,7 @@ author: Michele Bologna
 base_variant: slim
 build_packages: ''
 codecov: false
-coverage_fail_under: 90
+coverage_fail_under: 94
 description: Toggl time tracking dashboard and trend alerts
 entrypoint: entrypoint
 forge: github

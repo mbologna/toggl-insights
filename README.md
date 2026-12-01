@@ -1,6 +1,18 @@
 # Toggl Insights
 
 [![CI](https://github.com/mbologna/toggl-insights/actions/workflows/ci.yml/badge.svg)](https://github.com/mbologna/toggl-insights/actions/workflows/ci.yml)
+[![coverage gate](https://img.shields.io/badge/coverage%20gate-%E2%89%A594%25-brightgreen)](pyproject.toml)
+[![release](https://img.shields.io/github/v/release/mbologna/toggl-insights?sort=semver)](https://github.com/mbologna/toggl-insights/releases)
+[![Python](https://img.shields.io/badge/python-%E2%89%A53.15-blue?logo=python&logoColor=white)](pyproject.toml)
+[![image](https://img.shields.io/badge/image-ghcr.io%2Fmbologna%2Ftoggl--insights-blue?logo=docker&logoColor=white)](https://github.com/mbologna/toggl-insights/pkgs/container/toggl-insights)
+[![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![Checked with mypy](https://www.mypy-lang.org/static/mypy_badge.svg)](https://mypy-lang.org/)
+[![security: bandit](https://img.shields.io/badge/security-bandit-yellow.svg)](https://github.com/PyCQA/bandit)
+[![pre-commit](https://img.shields.io/badge/pre--commit-enabled-brightgreen?logo=pre-commit)](https://github.com/pre-commit/pre-commit)
+[![Renovate](https://img.shields.io/badge/renovate-enabled-brightgreen?logo=renovatebot)](https://docs.renovatebot.com/)
+[![Conventional Commits](https://img.shields.io/badge/Conventional%20Commits-1.0.0-%23FE5196?logo=conventionalcommits&logoColor=white)](https://www.conventionalcommits.org/)
+[![Copier](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/copier-org/copier/master/img/badge/badge-grayscale-inverted-border-orange.json)](https://github.com/mbologna/python-app-template)
 
 A time-tracking dashboard and alerts for [Toggl Track](https://track.toggl.com),
 built on its Reports API. Toggl's APIs return only recent history on demand, so
@@ -128,22 +140,6 @@ uv run toggl-alerts --session-gap  # lapsed-routine nudge
 Set `ALERT_DRY_RUN=true` to log what would be sent without actually posting to
 Apprise (cooldowns still update, so this doesn't give repeated test runs a
 clean slate).
-
-### Tests & lint
-
-```bash
-uv run pytest
-uv run ruff check .
-uv run ruff format --check .
-pre-commit run --all-files   # ruff, mypy, bandit, hadolint, etc.
-```
-
-Dependencies resolve only to releases at least 7 days old (`exclude-newer` in
-`pyproject.toml`), and the Docker image installs exactly what `uv.lock` pins.
-To take a CVE fix released less than 7 days ago, add a temporary
-`exclude-newer-package = { <package> = false }` override under `[tool.uv]`,
-run `uv lock --upgrade-package <package>`, and drop the override once the
-release is a week old.
 
 ## Recurring activities
 
@@ -370,6 +366,27 @@ GitHub Actions builds the image and publishes it to
 as a Deployment for the dashboard plus one CronJob per alert entrypoint
 and one for `toggl-cleanup --scheduled`.
 
+## Development
+
+```sh
+uv run pytest                     # with the coverage gate from pyproject.toml
+uv run ruff check . && uv run ruff format --check .
+uv run pre-commit install         # the same checks before each commit
+uv run pre-commit run --all-files # ruff, mypy, bandit, hadolint, etc.
+docker build -t toggl-insights .
+```
+
+Dependencies resolve only to releases at least 7 days old (`exclude-newer`
+in `pyproject.toml`), and the image installs exactly what `uv.lock` pins.
+To take a CVE fix released less than 7 days ago, add the package to
+`exclude-newer-package` under `[tool.uv]` as `<name> = false`, run
+`uv lock --upgrade-package <name>`, and remove the entry once the release
+is a week old.
+
+The skeleton (Dockerfile, CI, lint and test configuration) comes from
+[python-app-template](https://github.com/mbologna/python-app-template);
+Renovate proposes its updates as pull requests.
+
 ## Why not an existing tool
 
 - Toggl's own reports, Goals (up to 4 in Toggl 2.0) and long-timer emails keep
@@ -384,8 +401,16 @@ Checked 2026-11-23.
 ## Versioning
 
 Releases follow SemVer: [auto-release](https://github.com/mbologna/auto-release)
-tags `vX.Y.Z` on Mondays from the Conventional Commit types merged since the
-last tag (`feat` minor; `fix`, `perf`, `revert` patch; a breaking change
-major), and each tag publishes the image as `X.Y.Z`, `X.Y` and `latest`; the
-`version` in `pyproject.toml` stays `0.0.0`. See the
+tags `vX.Y.Z` from the Conventional Commit types (`feat` minor; `fix`,
+`perf`, `revert` patch; a breaking change major). A weekly CI run (Monday
+06:00 UTC) tags the next version when such a commit landed, or a
+maintenance patch when dependency updates are waiting; a CVE fix releases
+on the push that brings it. Only a tag builds and pushes the image, as
+`X.Y.Z`, `X.Y` and `latest`, with the version in its
+`org.opencontainers.image.version` label. `version` in `pyproject.toml` is a
+placeholder and stays `0.0.0`. See the
 [versioning standard](https://github.com/mbologna/.github/blob/main/VERSIONING.md).
+
+## Licence
+
+MIT: see [LICENSE](LICENSE).
