@@ -398,6 +398,7 @@ class TestTogglArchiveSchema:
         assert archive.schema_version() == 1
         assert archive.get_entries(1) == [{"start": "2026-01-01T10:00:00Z", "duration": 3600}]
         assert archive.rows_by_id() == {1: (1, "2026-01-01T10:00:00Z", 3600, None, None, 0, "[]")}
+        assert [e["deleted_at"] for e in archive.entries(include_deleted=True)] == [None]
 
     def test_upsert_stores_every_field(self, tmp_path):
         archive = TogglArchive(str(tmp_path / "toggl.db"))

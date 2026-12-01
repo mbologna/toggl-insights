@@ -5,6 +5,8 @@ Usage:
     toggl-cleanup --apply [--limit N]    # change it in Toggl and the archive
     toggl-cleanup --restore RUN_ID       # undo an --apply run
     toggl-cleanup --scheduled            # weekly CronJob: apply within a budget, report via Apprise
+    toggl-cleanup --deleted              # list archived entries that were deleted in Toggl
+    toggl-cleanup --undelete ID [ID...]  # re-create such entries in Toggl
     options: --since YYYY-MM-DD (default: 90 days ago), --description WORDS,
              --rule stub|daily|long (only that rule)
 
@@ -316,7 +318,7 @@ def apply(
             original = writer.get_entry(keep["id"])
             if original is None:
                 # Already gone from Toggl: the archive was stale. Re-run to re-evaluate the rest.
-                archive.delete_ids([keep["id"]])
+                archive.mark_deleted([keep["id"]])
                 logger.warning("Skipped %s on %s: #%d is no longer in Toggl", c.rule, c.day, keep["id"])
                 continue
             log.append(
@@ -333,7 +335,7 @@ def apply(
         for entry in drop:
             original = writer.get_entry(entry["id"])
             if original is None:
-                archive.delete_ids([entry["id"]])
+                archive.mark_deleted([entry["id"]])
                 logger.info("#%d was already deleted in Toggl", entry["id"])
                 continue
             log.append(
@@ -346,7 +348,7 @@ def apply(
                 }
             )
             writer.delete_entry(entry["id"])
-            archive.delete_ids([entry["id"]])
+            archive.mark_deleted([entry["id"]])
         logger.info("Applied %s on %s: %s", c.rule, c.day, c.description)
         yield c
 
@@ -392,6 +394,53 @@ def restore(run_id: str, writer: TogglWriteClient, archive: TogglArchive, log: B
     return len(changes)
 
 
+def list_deleted(archive: TogglArchive) -> str:
+    """The archived entries marked deleted in Toggl, the latest deletion first."""
+    rows = sorted(
+        (e for e in archive.entries(include_deleted=True) if e["deleted_at"]),
+        key=lambda e: (e["deleted_at"], e["start_iso"]),
+        reverse=True,
+    )
+    if not rows:
+        return "No archived entry is marked deleted."
+    lines = [f"{len(rows)} archived entries deleted in Toggl (re-create with --undelete ID ...):"]
+    for e in rows:
+        lines.append(
+            f"  #{e['id']}  {e['start_iso'][:16]}  {_secs(e['duration_secs'])}  "
+            f"{e['description'] or '(no description)'}  (deleted {e['deleted_at'][:10]})"
+        )
+    return "\n".join(lines)
+
+
+def undelete(ids: list[int], writer: TogglWriteClient, archive: TogglArchive) -> int:
+    """Re-create in Toggl archived entries marked deleted, from the archive's copy.
+    Each comes back with a new id; the old row stays marked deleted. An entry
+    Toggl still has (marked by mistake) is skipped, not duplicated."""
+    found = {e["id"]: e for e in archive.entries(include_deleted=True, ids=ids) if e["deleted_at"]}
+    unknown = sorted(set(ids) - found.keys())
+    if unknown:
+        raise SystemExit(f"Not in the archive as deleted: {', '.join(f'#{i}' for i in unknown)}")
+    created_count = 0
+    for entry_id, e in found.items():
+        if writer.get_entry(entry_id) is not None:
+            logger.info("#%d is still in Toggl; skipped", entry_id)
+            continue
+        entry = {
+            "start": e["start_iso"],
+            "duration": e["duration_secs"],
+            "project_id": e["project_id"] or None,
+            "description": e["description"],
+            "task_id": e["task_id"],
+            "billable": e["billable"],
+            "tag_ids": e["tag_ids"] or None,
+        }
+        created = writer.create_entry(entry)
+        archive.upsert([{**entry, "id": created["id"], "tag_ids": e["tag_ids"], "stop": "x"}])
+        logger.info("Re-created #%d as #%d", entry_id, created["id"])
+        created_count += 1
+    return created_count
+
+
 def within_budget(candidates: list[Candidate], max_writes: int) -> tuple[list[Candidate], list[Candidate]]:
     """Split the applicable candidates into (this run, left for later) by write
     count, never splitting one. A single candidate over the whole budget still
@@ -421,15 +470,16 @@ def history_line(archive: TogglArchive, now: datetime) -> tuple[str, bool]:
     complete = [c for c in checks if c["complete"]]
     if not complete:
         return f"History vs Toggl: no complete check in the last {_REVIEW_DAYS} days", True
-    added, updated, removed, refused = (sum(c[k] for c in complete) for k in ("added", "updated", "removed", "refused"))
-    if refused:
-        line = (
-            f"History vs Toggl: Toggl no longer returns {refused} archived entries, left in place "
-            "(too many at once to trust): check the workspace"
-        )
-        return line, True
+    added, updated, removed = (sum(c[k] for c in complete) for k in ("added", "updated", "removed"))
+    # Held entries are counted again by every check until confirmed: the latest one says how many still are.
+    held = complete[-1]["refused"]
+    parts = []
     if added or updated or removed:
-        return f"History vs Toggl: {added} added, {updated} updated, {removed} removed this week", True
+        parts.append(f"{added} added, {updated} updated, {removed} deleted this week")
+    if held:
+        parts.append(f"{held} more gone from Toggl, too many at once: marked deleted once missing for a day")
+    if parts:
+        return "History vs Toggl: " + "; ".join(parts), True
     return "History vs Toggl: matches", False
 
 
@@ -524,6 +574,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--limit", type=int, help="apply at most this many findings")
     parser.add_argument("--restore", metavar="RUN_ID", help="undo an --apply run")
     parser.add_argument("--scheduled", action="store_true", help="weekly CronJob mode (see above)")
+    parser.add_argument("--deleted", action="store_true", help="list archived entries deleted in Toggl")
+    parser.add_argument(
+        "--undelete", type=int, nargs="+", metavar="ID", help="re-create these deleted entries in Toggl"
+    )
     args = parser.parse_args(argv)
 
     db_path = os.environ.get("TOGGL_DB_PATH", "/data/toggl.db")
@@ -542,6 +596,15 @@ def main(argv: list[str] | None = None) -> None:
     if args.restore:
         count = restore(args.restore, writer(), archive, log)
         print(f"Restored {count} changes of run {args.restore}.")
+        return
+
+    if args.deleted:
+        print(list_deleted(archive))
+        return
+
+    if args.undelete:
+        count = undelete(args.undelete, writer(), archive)
+        print(f"Re-created {count} of {len(args.undelete)} entries in Toggl.")
         return
 
     today = local_today()

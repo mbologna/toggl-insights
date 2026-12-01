@@ -182,12 +182,30 @@ class TestSyncArchiveOnce:
         with patch.object(main, "date_range_for_granularity", return_value=("2026-07-26", "2026-10-24")):
             main._sync_archive_once()
         with closing(sqlite3.connect(db_path)) as conn, conn:
-            return sorted(r[0] for r in conn.execute("SELECT id FROM time_entries"))
+            return sorted(r[0] for r in conn.execute("SELECT id FROM live_entries"))
 
-    def test_removes_entries_deleted_in_toggl(self, tmp_path, monkeypatch):
+    def test_marks_entries_deleted_in_toggl_and_keeps_them(self, tmp_path, monkeypatch):
         kept = [_archived(i, "2026-10-01") for i in range(1, 11)]
         ids = self._sync(tmp_path, monkeypatch, [*kept, _archived(99, "2026-10-02")], kept)
         assert ids == list(range(1, 11))
+        (gone,) = TogglArchive(main._DB_PATH).entries(include_deleted=True, ids=[99])
+        assert gone["deleted_at"] is not None
+
+    def test_an_entry_toggl_returns_again_is_live_again(self, tmp_path, monkeypatch):
+        kept = [_archived(i, "2026-10-01") for i in range(1, 11)]
+        self._sync(tmp_path, monkeypatch, [*kept, _archived(99, "2026-10-02")], kept)
+        ids = self._sync(tmp_path, monkeypatch, [], [*kept, _archived(99, "2026-10-02")])
+        assert 99 in ids
+
+    def test_a_big_batch_is_marked_once_missing_for_a_day(self, tmp_path, monkeypatch):
+        archived = [_archived(i, "2026-10-01") for i in range(1, 11)]
+        # 3 of 10 missing: over 20%, so held at first...
+        assert self._sync(tmp_path, monkeypatch, archived, archived[:7]) == list(range(1, 11))
+        # ...and marked once they have been missing for _CONFIRM_MISSING_HOURS.
+        later = main.datetime.now(tz=main.UTC) + timedelta(hours=main._CONFIRM_MISSING_HOURS + 1)
+        with patch.object(main, "datetime", wraps=main.datetime) as fake:
+            fake.now.return_value = later
+            assert self._sync(tmp_path, monkeypatch, [], archived[:7]) == list(range(1, 8))
 
     def test_keeps_entries_outside_the_window_and_on_its_first_day(self, tmp_path, monkeypatch):
         kept = [_archived(i, "2026-10-01") for i in range(1, 11)]
@@ -204,7 +222,7 @@ class TestSyncArchiveOnce:
         archived = [_archived(i, "2026-10-01") for i in range(1, 11)]
         assert self._sync(tmp_path, monkeypatch, archived, []) == list(range(1, 11))
 
-    def test_refuses_to_remove_a_large_share_of_the_window(self, tmp_path, monkeypatch):
+    def test_holds_a_large_share_of_the_window(self, tmp_path, monkeypatch):
         archived = [_archived(i, "2026-10-01") for i in range(1, 11)]
         ids = self._sync(tmp_path, monkeypatch, archived, archived[:7])
         assert ids == list(range(1, 11))
@@ -353,6 +371,59 @@ class TestApiData:
 
         main._responses.clear()
         assert client.get("/api/data").json()["daily"] != []
+
+
+class TestApiExport:
+    @pytest.fixture
+    def archive(self, client):
+        archive = TogglArchive(main._DB_PATH)
+        archive.upsert_catalogs(
+            {
+                "projects": [{"id": 1, "name": "Work", "color": "#1", "active": False}],
+                "tags": [{"id": 5, "name": "focus"}],
+                "clients": [{"id": 9, "name": "Acme"}],
+            }
+        )
+        base = {"project_id": 1, "stop": "x", "duration": 3600, "description": "Report, draft"}
+        archive.upsert(
+            [
+                {**base, "id": 1, "start": "2026-04-01T10:00:00+02:00", "tag_ids": [5], "billable": True},
+                {**base, "id": 2, "start": "2026-04-02T10:00:00+02:00"},
+            ]
+        )
+        archive.mark_deleted([2])
+        return archive
+
+    def test_json_has_everything(self, client, archive):
+        data = client.get("/api/export").json()
+        assert data["projects"] == [{"id": 1, "name": "Work", "color": "#1", "active": 0, "client_id": None}]
+        assert (data["tags"], data["clients"]) == ([{"id": 5, "name": "focus"}], [{"id": 9, "name": "Acme"}])
+        (entry,) = data["entries"]
+        assert entry == {
+            "id": 1,
+            "start": "2026-04-01T10:00:00+02:00",
+            "duration_secs": 3600,
+            "description": "Report, draft",
+            "project_id": 1,
+            "task_id": None,
+            "billable": True,
+            "tag_ids": [5],
+            "deleted_at": None,
+        }
+
+    def test_deleted_entries_on_request(self, client, archive):
+        entries = client.get("/api/export", params={"include_deleted": True}).json()["entries"]
+        assert [e["id"] for e in entries] == [1, 2]
+        assert entries[1]["deleted_at"] is not None
+
+    def test_csv(self, client, archive):
+        resp = client.get("/api/export", params={"format": "csv"})
+        assert resp.headers["content-type"].startswith("text/csv")
+        assert "attachment" in resp.headers["content-disposition"]
+        assert resp.text.splitlines() == [
+            "id,start,duration_secs,description,project,tags,task_id,billable,deleted_at",
+            '1,2026-04-01T10:00:00+02:00,3600,"Report, draft",Work,focus,,True,',
+        ]
 
 
 class TestApiTags:

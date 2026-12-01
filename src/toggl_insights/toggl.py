@@ -401,6 +401,10 @@ class TogglArchive:
     since the first version are migrated in place in __init__; rows archived
     before then get their values from the full history check that a schema
     version bump triggers.
+
+    Nothing is ever deleted: an entry gone from Toggl gets a deleted_at
+    timestamp, and the live_entries view, which every statistic reads, leaves
+    it out. Upserting it again (Toggl returning it after all) brings it back.
     """
 
     SCHEMA_VERSION = 2
@@ -410,6 +414,7 @@ class TogglArchive:
         "task_id": "INTEGER",
         "billable": "INTEGER NOT NULL DEFAULT 0",
         "tag_ids": "TEXT NOT NULL DEFAULT '[]'",
+        "deleted_at": "TEXT",
     }
 
     _SCHEMA = """
@@ -449,6 +454,10 @@ class TogglArchive:
             id    INTEGER PRIMARY KEY,
             name  TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS missing_entries (
+            id     INTEGER PRIMARY KEY,
+            since  TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS alert_cooldowns (
             alert_type  TEXT    NOT NULL,
             project_id  INTEGER NOT NULL,
@@ -468,6 +477,10 @@ class TogglArchive:
                 if name not in columns:
                     conn.execute(f"ALTER TABLE time_entries ADD COLUMN {name} {declaration}")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_description ON time_entries (description)")
+            # After the migrations: the view needs deleted_at to exist.
+            conn.execute(
+                "CREATE VIEW IF NOT EXISTS live_entries AS SELECT * FROM time_entries WHERE deleted_at IS NULL"
+            )
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -478,6 +491,7 @@ class TogglArchive:
 
     def upsert(self, raw_entries: list[dict]) -> int:
         """Upsert completed entries (with or without a project) into the archive.
+        An entry marked deleted that comes back is live again.
 
         Returns the number of rows written.
         """
@@ -491,6 +505,7 @@ class TogglArchive:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
+            conn.executemany("DELETE FROM missing_entries WHERE id = ?", [(r[0],) for r in rows])
         return len(rows)
 
     def upsert_catalogs(self, catalogs: dict[str, list[dict]]) -> None:
@@ -510,21 +525,33 @@ class TogglArchive:
                     [(item["id"], item.get("name") or "") for item in catalogs.get(table, [])],
                 )
 
-    def get_projects(self) -> list[dict]:
+    def get_projects(self, include_archived: bool = False) -> list[dict]:
         """Active projects ({id, name, color}) by name, then "No project" when
-        entries without one are archived."""
+        entries without one are archived. include_archived adds the archived
+        ones, and each project's active flag and client_id."""
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                "SELECT id, name, color FROM projects WHERE active ORDER BY name COLLATE NOCASE, id"
-            ).fetchall()
+            if include_archived:
+                rows = conn.execute(
+                    "SELECT id, name, color, active, client_id FROM projects ORDER BY name COLLATE NOCASE, id"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, name, color FROM projects WHERE active ORDER BY name COLLATE NOCASE, id"
+                ).fetchall()
             orphans = conn.execute(
-                "SELECT 1 FROM time_entries WHERE project_id = ? LIMIT 1", (NO_PROJECT_ID,)
+                "SELECT 1 FROM live_entries WHERE project_id = ? LIMIT 1", (NO_PROJECT_ID,)
             ).fetchone()
         projects = [dict(r) for r in rows]
         if orphans:
             projects.append({"id": NO_PROJECT_ID, "name": "No project", "color": ""})
         return projects
+
+    def get_clients(self) -> list[dict]:
+        """Every known client ({id, name}) by name."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(r) for r in conn.execute("SELECT id, name FROM clients ORDER BY name COLLATE NOCASE, id")]
 
     def get_tags(self) -> list[dict]:
         """Every known tag ({id, name}) by name."""
@@ -550,7 +577,7 @@ class TogglArchive:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                "SELECT start_iso, duration_secs FROM time_entries WHERE project_id = ? ORDER BY start_iso",
+                "SELECT start_iso, duration_secs FROM live_entries WHERE project_id = ? ORDER BY start_iso",
                 (project_id,),
             ).fetchall()
         return [{"start": r["start_iso"], "duration": r["duration_secs"]} for r in rows]
@@ -561,7 +588,7 @@ class TogglArchive:
         tags is listed under each."""
         skip = set(ignored)
         with self._connect() as conn:
-            rows = conn.execute("SELECT tag_ids, start_iso, duration_secs FROM time_entries ORDER BY start_iso")
+            rows = conn.execute("SELECT tag_ids, start_iso, duration_secs FROM live_entries ORDER BY start_iso")
             by_tag: dict[int, list[dict]] = {}
             for tag_ids, start, duration in rows:
                 entry = {"start": start, "duration": duration}
@@ -574,7 +601,7 @@ class TogglArchive:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                "SELECT start_iso, duration_secs FROM time_entries WHERE description = ? ORDER BY start_iso",
+                "SELECT start_iso, duration_secs FROM live_entries WHERE description = ? ORDER BY start_iso",
                 (description,),
             ).fetchall()
         return [{"start": r["start_iso"], "duration": r["duration_secs"]} for r in rows]
@@ -584,7 +611,7 @@ class TogglArchive:
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                "SELECT id, description, start_iso, duration_secs FROM time_entries "
+                "SELECT id, description, start_iso, duration_secs FROM live_entries "
                 "WHERE description != '' AND start_iso >= ? AND duration_secs > 0 ORDER BY start_iso",
                 (since,),
             ).fetchall()
@@ -599,7 +626,7 @@ class TogglArchive:
         complete fetch of that range."""
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT id FROM time_entries WHERE substr(start_iso, 1, 10) BETWEEN ? AND ? ORDER BY start_iso",
+                "SELECT id FROM live_entries WHERE substr(start_iso, 1, 10) BETWEEN ? AND ? ORDER BY start_iso",
                 (start_day, end_day),
             ).fetchall()
         return [r[0] for r in rows if r[0] not in present_ids]
@@ -608,18 +635,50 @@ class TogglArchive:
         """Number of archived entries that started on local days start_day..end_day (inclusive)."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT COUNT(*) FROM time_entries WHERE substr(start_iso, 1, 10) BETWEEN ? AND ?",
+                "SELECT COUNT(*) FROM live_entries WHERE substr(start_iso, 1, 10) BETWEEN ? AND ?",
                 (start_day, end_day),
             ).fetchone()
         return row[0]
 
-    def delete_ids(self, ids: list[int]) -> int:
-        """Delete archived entries by Toggl id. Returns the number of rows removed."""
-        if not ids:
+    def mark_deleted(self, ids: Iterable[int]) -> int:
+        """Mark live archived entries as deleted in Toggl (now). Returns how many were."""
+        now = datetime.now(tz=UTC).isoformat()
+        rows = [(now, i) for i in ids]
+        if not rows:
             return 0
         with self._connect() as conn:
-            cursor = conn.executemany("DELETE FROM time_entries WHERE id = ?", [(i,) for i in ids])
+            cursor = conn.executemany(
+                "UPDATE time_entries SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL", rows
+            )
+            conn.executemany("DELETE FROM missing_entries WHERE id = ?", [(i,) for _, i in rows])
         return cursor.rowcount
+
+    def note_missing(self, ids: Iterable[int]) -> dict[int, datetime]:
+        """Record that these archived entries were missing from a complete fetch,
+        keeping the first time each was, and return that time for each."""
+        ids = list(ids)
+        now = datetime.now(tz=UTC).isoformat()
+        with self._connect() as conn:
+            conn.executemany("INSERT OR IGNORE INTO missing_entries (id, since) VALUES (?, ?)", [(i, now) for i in ids])
+            since = dict(conn.execute("SELECT id, since FROM missing_entries"))
+        return {i: datetime.fromisoformat(since[i]) for i in ids}
+
+    def entries(self, include_deleted: bool = False, ids: Iterable[int] | None = None) -> list[dict]:
+        """Archived entries with every stored field, by start: live ones, or all
+        with their deleted_at; only the given ids if any."""
+        table = "time_entries" if include_deleted else "live_entries"
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT id, project_id, start_iso, duration_secs, description, task_id, billable, tag_ids, "  # nosec B608: a fixed table name
+                f"deleted_at FROM {table} ORDER BY start_iso"
+            ).fetchall()
+        wanted = set(ids) if ids is not None else None
+        return [
+            {**dict(r), "billable": bool(r["billable"]), "tag_ids": json.loads(r["tag_ids"])}
+            for r in rows
+            if wanted is None or r["id"] in wanted
+        ]
 
     def rows_by_id(self) -> dict[int, tuple]:
         """Every archived entry as id -> the tuple row_of() gives a fetched entry,
@@ -627,7 +686,7 @@ class TogglArchive:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT id, project_id, start_iso, duration_secs, description, task_id, billable, tag_ids "
-                "FROM time_entries"
+                "FROM live_entries"
             )
             return {r[0]: tuple(r[1:]) for r in rows}
 
@@ -712,7 +771,7 @@ class TogglArchive:
                 SELECT substr(start_iso, 1, 10) AS day,
                        project_id,
                        ROUND(SUM(duration_secs) / 3600.0, 4) AS hours
-                FROM time_entries
+                FROM live_entries
                 GROUP BY day, project_id
                 ORDER BY day
                 """
@@ -740,7 +799,7 @@ class TogglArchive:
         """
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
-            rows = conn.execute("SELECT start_iso, duration_secs FROM time_entries ORDER BY start_iso").fetchall()
+            rows = conn.execute("SELECT start_iso, duration_secs FROM live_entries ORDER BY start_iso").fetchall()
 
         buckets: dict[tuple[int, int], float] = {}
         for row in rows:
@@ -758,13 +817,13 @@ class TogglArchive:
     def get_last_entry_time(self) -> str | None:
         """Return the start_iso of the most recently started entry, or None."""
         with self._connect() as conn:
-            row = conn.execute("SELECT start_iso FROM time_entries ORDER BY start_iso DESC LIMIT 1").fetchone()
+            row = conn.execute("SELECT start_iso FROM live_entries ORDER BY start_iso DESC LIMIT 1").fetchone()
         return row[0] if row else None
 
     def get_earliest_entry_time(self) -> str | None:
         """Return the start_iso of the earliest archived entry, or None."""
         with self._connect() as conn:
-            row = conn.execute("SELECT start_iso FROM time_entries ORDER BY start_iso ASC LIMIT 1").fetchone()
+            row = conn.execute("SELECT start_iso FROM live_entries ORDER BY start_iso ASC LIMIT 1").fetchone()
         return row[0] if row else None
 
 

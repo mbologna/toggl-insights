@@ -30,6 +30,9 @@ Dockerfile                     # two stages: uv sync --locked into /opt/venv, th
   ones, each its own priority group, tried in order and retried once before
   the next. It returns False rather than raising; check it when sending
   matters.
+- The archive never deletes an entry: one gone from Toggl gets `deleted_at`,
+  and every statistic reads the `live_entries` view, which leaves it out.
+  Query `time_entries` directly only to include deleted entries.
 - Only main.py's sync thread reads from Toggl and only cleanup.py writes to
   it; alerts read the archive alone. A change to what the archive stores
   bumps `TogglArchive.SCHEMA_VERSION`, which triggers one full history

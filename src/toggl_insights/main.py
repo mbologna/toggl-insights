@@ -1,5 +1,7 @@
 """Toggl Insights — dashboard and trend alert server."""
 
+import csv
+import io
 import logging
 import os
 import threading
@@ -11,7 +13,7 @@ from typing import Annotated, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from toggl_insights.toggl import (
     LAST_SYNC_KEY,
@@ -75,9 +77,11 @@ _sync_started_at: float | None = None
 # a stuck thread.
 _history_check_running = False
 _STALE_SYNC_AFTER_SECONDS = 3 * _SYNC_INTERVAL_SECONDS
-# Largest share of the synced window's archived entries a single sync may
-# delete as "gone from Toggl" (see _remove_deleted_entries).
+# Largest share of the synced window's archived entries a single sync marks
+# deleted at once; a bigger batch waits until the same entries have been
+# missing for _CONFIRM_MISSING_HOURS (see _remove_deleted_entries).
 _RECONCILE_MAX_FRACTION = 0.2
+_CONFIRM_MISSING_HOURS = 20
 
 GRANULARITIES = ["daily", "weekly", "monthly", "yearly"]
 
@@ -132,8 +136,9 @@ def _refresh_catalogs(archive: TogglArchive, entries: list[dict], force: bool = 
 
 def _apply_window(archive: TogglArchive, raw: list[dict], start_date: str, end_date: str) -> dict[str, int]:
     """Make the archive match a complete fetch of start_date..end_date: upsert it
-    and drop what Toggl no longer returns. Returns how many entries were added,
-    updated and removed, and how many removals were refused (see
+    and mark deleted what Toggl no longer returns. Returns how many entries were
+    added (an entry marked deleted that came back counts too), updated and
+    removed, and how many removals are held for confirmation (see
     _remove_deleted_entries)."""
     before = archive.rows_by_id()
     stored = [e for e in raw if e.get("id") and e.get("stop")]
@@ -145,35 +150,48 @@ def _apply_window(archive: TogglArchive, raw: list[dict], start_date: str, end_d
 
 
 def _remove_deleted_entries(archive: TogglArchive, raw: list[dict], start_date: str, end_date: str) -> tuple[int, int]:
-    """Delete archived entries in the synced window that Toggl no longer returns.
-    Returns (removed, refused).
+    """Mark deleted the archived entries in the synced window that Toggl no
+    longer returns. Returns (removed, held).
 
     upsert alone never forgets, so an entry deleted in Toggl would count in
     every stat forever. The window's first day is skipped: the API filters by
     the user's timezone, so entries near that boundary may fall either side.
-    Refuses an empty fetch, or one that would remove more than
-    _RECONCILE_MAX_FRACTION of the window: that looks like an API anomaly, not
-    deletions, and the archive is the only copy of the history.
+
+    Up to _RECONCILE_MAX_FRACTION of the window is marked at once. A bigger
+    batch (a deleted project, or an API anomaly) is held: each entry is marked
+    only once it has been missing from complete fetches for
+    _CONFIRM_MISSING_HOURS, which an anomaly rarely survives and a real
+    deletion always does. Marked entries stay in the archive, and come back if
+    Toggl ever returns them again.
     """
-    if not raw:
-        return 0, 0
     first_day = (date.fromisoformat(start_date) + timedelta(days=1)).isoformat()
     missing = archive.ids_missing_from(first_day, end_date, {e["id"] for e in raw})
     if not missing:
         return 0, 0
     archived = archive.count_entries_between(first_day, end_date)
-    if len(missing) > _RECONCILE_MAX_FRACTION * archived:
-        logger.error(
-            "Toggl no longer returns %d of %d archived entries (%s → %s); not deleting them, check the workspace",
-            len(missing),
+    if len(missing) <= _RECONCILE_MAX_FRACTION * archived:
+        removed = archive.mark_deleted(missing)
+        logger.info("Marked %d archived entries deleted in Toggl: %s", removed, missing)
+        return removed, 0
+
+    cutoff = datetime.now(tz=UTC) - timedelta(hours=_CONFIRM_MISSING_HOURS)
+    since = archive.note_missing(missing)
+    confirmed = [i for i in missing if since[i] <= cutoff]
+    held = len(missing) - len(confirmed)
+    removed = archive.mark_deleted(confirmed)
+    if removed:
+        logger.info("Marked %d archived entries deleted in Toggl, missing for %dh+", removed, _CONFIRM_MISSING_HOURS)
+    if held:
+        logger.warning(
+            "Toggl no longer returns %d of %d archived entries (%s → %s): marking them deleted once they "
+            "have been missing for %dh",
+            held,
             archived,
             first_day,
             end_date,
+            _CONFIRM_MISSING_HOURS,
         )
-        return 0, len(missing)
-    removed = archive.delete_ids(missing)
-    logger.info("Removed %d archived entries deleted in Toggl: %s", removed, missing)
-    return removed, 0
+    return removed, held
 
 
 def _check_history_if_due(now: datetime | None = None) -> None:
@@ -518,6 +536,69 @@ def api_sessions_typical(
     mode: Literal["sum", "span"] = "sum",
 ) -> dict:
     return _build_typical_session(TogglArchive(_DB_PATH), description, weeks, local_today(), mode)
+
+
+def _build_export(archive: TogglArchive, include_deleted: bool) -> dict:
+    """The whole archive: every catalog and every entry with all its fields
+    (project and tags by id; deleted_at set on entries deleted in Toggl)."""
+    return {
+        "exported_at": datetime.now(tz=UTC).isoformat(),
+        "synced_at": archive.get_meta(LAST_SYNC_KEY),
+        "projects": [p for p in archive.get_projects(include_archived=True) if p["id"]],
+        "tags": archive.get_tags(),
+        "clients": archive.get_clients(),
+        "entries": [
+            {**{k: v for k, v in e.items() if k != "start_iso"}, "start": e["start_iso"]}
+            for e in archive.entries(include_deleted=include_deleted)
+        ],
+    }
+
+
+_EXPORT_COLUMNS = [
+    "id",
+    "start",
+    "duration_secs",
+    "description",
+    "project",
+    "tags",
+    "task_id",
+    "billable",
+    "deleted_at",
+]
+
+
+def _export_csv(data: dict) -> str:
+    """One row per entry, with project and tag names in place of ids."""
+    projects = {p["id"]: p["name"] for p in data["projects"]}
+    tags = {t["id"]: t["name"] for t in data["tags"]}
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=_EXPORT_COLUMNS, extrasaction="ignore")
+    writer.writeheader()
+    for e in data["entries"]:
+        writer.writerow(
+            {
+                **e,
+                "project": projects.get(e["project_id"], ""),
+                "tags": "; ".join(tags.get(t, f"Tag {t}") for t in e["tag_ids"]),
+            }
+        )
+    return out.getvalue()
+
+
+@app.get("/api/export", response_model=None)
+def api_export(
+    format: Literal["json", "csv"] = "json",
+    include_deleted: bool = False,
+) -> dict | Response:
+    data = _build_export(TogglArchive(_DB_PATH), include_deleted)
+    if format == "json":
+        return data
+    filename = f"toggl-insights-{data['exported_at'][:10]}.csv"
+    return Response(
+        _export_csv(data),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/", response_class=FileResponse)
