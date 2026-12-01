@@ -34,8 +34,6 @@ repos:
         # so newer syntax isn't a parse error.
         language_version: python3.15
         args: [--ignore-missing-imports]
-        additional_dependencies:
-          - types-requests
 
   - repo: https://github.com/PyCQA/bandit
     rev: 1.9.4
