@@ -373,6 +373,59 @@ class TestApiData:
         assert client.get("/api/data").json()["daily"] != []
 
 
+class TestApiExport:
+    @pytest.fixture
+    def archive(self, client):
+        archive = TogglArchive(main._DB_PATH)
+        archive.upsert_catalogs(
+            {
+                "projects": [{"id": 1, "name": "Work", "color": "#1", "active": False}],
+                "tags": [{"id": 5, "name": "focus"}],
+                "clients": [{"id": 9, "name": "Acme"}],
+            }
+        )
+        base = {"project_id": 1, "stop": "x", "duration": 3600, "description": "Report, draft"}
+        archive.upsert(
+            [
+                {**base, "id": 1, "start": "2026-04-01T10:00:00+02:00", "tag_ids": [5], "billable": True},
+                {**base, "id": 2, "start": "2026-04-02T10:00:00+02:00"},
+            ]
+        )
+        archive.mark_deleted([2])
+        return archive
+
+    def test_json_has_everything(self, client, archive):
+        data = client.get("/api/export").json()
+        assert data["projects"] == [{"id": 1, "name": "Work", "color": "#1", "active": 0, "client_id": None}]
+        assert (data["tags"], data["clients"]) == ([{"id": 5, "name": "focus"}], [{"id": 9, "name": "Acme"}])
+        (entry,) = data["entries"]
+        assert entry == {
+            "id": 1,
+            "start": "2026-04-01T10:00:00+02:00",
+            "duration_secs": 3600,
+            "description": "Report, draft",
+            "project_id": 1,
+            "task_id": None,
+            "billable": True,
+            "tag_ids": [5],
+            "deleted_at": None,
+        }
+
+    def test_deleted_entries_on_request(self, client, archive):
+        entries = client.get("/api/export", params={"include_deleted": True}).json()["entries"]
+        assert [e["id"] for e in entries] == [1, 2]
+        assert entries[1]["deleted_at"] is not None
+
+    def test_csv(self, client, archive):
+        resp = client.get("/api/export", params={"format": "csv"})
+        assert resp.headers["content-type"].startswith("text/csv")
+        assert "attachment" in resp.headers["content-disposition"]
+        assert resp.text.splitlines() == [
+            "id,start,duration_secs,description,project,tags,task_id,billable,deleted_at",
+            '1,2026-04-01T10:00:00+02:00,3600,"Report, draft",Work,focus,,True,',
+        ]
+
+
 class TestApiTags:
     def test_hours_per_tag(self, client):
         archive = TogglArchive(main._DB_PATH)

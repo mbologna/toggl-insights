@@ -40,7 +40,8 @@ monthly reports, and a nudge when a habit lapses, through [Apprise](https://gith
    │    check against Toggl)      │   │  - monthly report            │
    │  - /api/data, /api/heatmap,  │   │  - session-gap nudge         │
    │    /api/hours, /api/sessions,│   └───────────────┬──────────────┘
-   │    /api/tags and /health     │                   │
+   │    /api/tags, /api/export    │                   │
+   │    and /health               │                   │
    │  - serves the dashboard      │                   │
    └──────────────────────────────┘                   │
                                                       │
@@ -284,6 +285,14 @@ sync; on a 402 the run waits for the quota to reset.
 from the archive's copy: start, duration, description, project, tags, task and
 billable flag. Each comes back with a new id. An entry Toggl still has is
 skipped, not duplicated.
+
+## Export
+
+`/api/export` returns the whole archive as JSON: every project (archived ones
+included), tag and client, and every entry with all its fields.
+`?format=csv` gives one row per entry with project and tag names instead (the
+dashboard's Export button). `?include_deleted=true` adds the entries deleted
+in Toggl, with their `deleted_at`.
 
 ## Notifications
 

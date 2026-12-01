@@ -525,14 +525,20 @@ class TogglArchive:
                     [(item["id"], item.get("name") or "") for item in catalogs.get(table, [])],
                 )
 
-    def get_projects(self) -> list[dict]:
+    def get_projects(self, include_archived: bool = False) -> list[dict]:
         """Active projects ({id, name, color}) by name, then "No project" when
-        entries without one are archived."""
+        entries without one are archived. include_archived adds the archived
+        ones, and each project's active flag and client_id."""
         with self._connect() as conn:
             conn.row_factory = sqlite3.Row
-            rows = conn.execute(
-                "SELECT id, name, color FROM projects WHERE active ORDER BY name COLLATE NOCASE, id"
-            ).fetchall()
+            if include_archived:
+                rows = conn.execute(
+                    "SELECT id, name, color, active, client_id FROM projects ORDER BY name COLLATE NOCASE, id"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, name, color FROM projects WHERE active ORDER BY name COLLATE NOCASE, id"
+                ).fetchall()
             orphans = conn.execute(
                 "SELECT 1 FROM live_entries WHERE project_id = ? LIMIT 1", (NO_PROJECT_ID,)
             ).fetchone()
@@ -540,6 +546,12 @@ class TogglArchive:
         if orphans:
             projects.append({"id": NO_PROJECT_ID, "name": "No project", "color": ""})
         return projects
+
+    def get_clients(self) -> list[dict]:
+        """Every known client ({id, name}) by name."""
+        with self._connect() as conn:
+            conn.row_factory = sqlite3.Row
+            return [dict(r) for r in conn.execute("SELECT id, name FROM clients ORDER BY name COLLATE NOCASE, id")]
 
     def get_tags(self) -> list[dict]:
         """Every known tag ({id, name}) by name."""

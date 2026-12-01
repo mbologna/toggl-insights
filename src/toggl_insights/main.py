@@ -1,5 +1,7 @@
 """Toggl Insights — dashboard and trend alert server."""
 
+import csv
+import io
 import logging
 import os
 import threading
@@ -11,7 +13,7 @@ from typing import Annotated, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from toggl_insights.toggl import (
     LAST_SYNC_KEY,
@@ -534,6 +536,69 @@ def api_sessions_typical(
     mode: Literal["sum", "span"] = "sum",
 ) -> dict:
     return _build_typical_session(TogglArchive(_DB_PATH), description, weeks, local_today(), mode)
+
+
+def _build_export(archive: TogglArchive, include_deleted: bool) -> dict:
+    """The whole archive: every catalog and every entry with all its fields
+    (project and tags by id; deleted_at set on entries deleted in Toggl)."""
+    return {
+        "exported_at": datetime.now(tz=UTC).isoformat(),
+        "synced_at": archive.get_meta(LAST_SYNC_KEY),
+        "projects": [p for p in archive.get_projects(include_archived=True) if p["id"]],
+        "tags": archive.get_tags(),
+        "clients": archive.get_clients(),
+        "entries": [
+            {**{k: v for k, v in e.items() if k != "start_iso"}, "start": e["start_iso"]}
+            for e in archive.entries(include_deleted=include_deleted)
+        ],
+    }
+
+
+_EXPORT_COLUMNS = [
+    "id",
+    "start",
+    "duration_secs",
+    "description",
+    "project",
+    "tags",
+    "task_id",
+    "billable",
+    "deleted_at",
+]
+
+
+def _export_csv(data: dict) -> str:
+    """One row per entry, with project and tag names in place of ids."""
+    projects = {p["id"]: p["name"] for p in data["projects"]}
+    tags = {t["id"]: t["name"] for t in data["tags"]}
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=_EXPORT_COLUMNS, extrasaction="ignore")
+    writer.writeheader()
+    for e in data["entries"]:
+        writer.writerow(
+            {
+                **e,
+                "project": projects.get(e["project_id"], ""),
+                "tags": "; ".join(tags.get(t, f"Tag {t}") for t in e["tag_ids"]),
+            }
+        )
+    return out.getvalue()
+
+
+@app.get("/api/export", response_model=None)
+def api_export(
+    format: Literal["json", "csv"] = "json",
+    include_deleted: bool = False,
+) -> dict | Response:
+    data = _build_export(TogglArchive(_DB_PATH), include_deleted)
+    if format == "json":
+        return data
+    filename = f"toggl-insights-{data['exported_at'][:10]}.csv"
+    return Response(
+        _export_csv(data),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/", response_class=FileResponse)
