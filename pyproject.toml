@@ -14,13 +14,10 @@ authors = [{ name = "Michele Bologna" }]
 requires-python = ">=3.15"
 dependencies = [
     "apprise>=2.2.0",
-<<<<<<< before updating
     "fastapi>=0.115.0",
     "uvicorn>=0.32.0",
     "requests>=2.33.1",
     "python-dotenv>=1.2.2",
-=======
->>>>>>> after updating
 ]
 
 [project.scripts]
