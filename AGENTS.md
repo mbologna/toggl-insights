@@ -1,4 +1,4 @@
-# AGENTS.md — toggl-insights
+# AGENTS.md: toggl-insights
 
 Toggl time tracking dashboard and trend alerts. User-facing docs: `README.md`.
 
@@ -18,18 +18,31 @@ Dockerfile                     # two stages: uv sync --locked into /opt/venv, th
 ## Conventions
 
 - Conventional Commits, header at most 72 characters. The commit subjects
-  that reach main are the release notes: `feat`/`fix`/`perf` release, `refactor`,
+  that reach main are the release notes: `feat`/`fix`/`perf`/`revert` release, `refactor`,
   `test`, `docs`, `ci`, `chore` don't (a dependency update to runtime files
-  ships in the weekly maintenance release).
+  ships in the weekly maintenance release). CI lints every commit with
+  [commitlint-config-mbologna](https://github.com/mbologna/commitlint-config)
+  and rejects `fixup!` commits; pull requests merge with a merge commit.
 - Coverage may not drop below `fail_under` in `pyproject.toml`; raise it
-  when tests are added.
+  when tests are added, through the template answer so the two stay equal:
+  `uvx copier update --defaults --vcs-ref=:current: -d coverage_fail_under=N`.
 - Dependencies: `uv add <pkg>`; uv.lock is committed and the image installs
   it with `--locked`. `exclude-newer` keeps releases younger than 7 days out.
+- Type stubs (`types-requests` and the like) go in the `dev` group,
+  `uv add --dev <stubs>`, for the template's pre-commit hooks that run
+  ruff, mypy and bandit in the project's environment (`uv run`). Until
+  those reach this project, the mypy hook also lists `types-requests` in
+  its `additional_dependencies`.
 - Notifications go through `alerts._send_alert()` (the apprise library) with
   the `APPRISE_URL` environment variable: one URL or several space-separated
   ones, each its own priority group, tried in order and retried once before
   the next. It returns False rather than raising; check it when sending
   matters.
+- The image: non-root (uid 1000), no pip, nothing written outside `/tmp`
+  or a mounted volume.
+
+## Archive and Toggl access
+
 - The archive never deletes an entry: one gone from Toggl gets `deleted_at`,
   and every statistic reads the `live_entries` view, which leaves it out.
   Query `time_entries` directly only to include deleted entries.
@@ -37,21 +50,19 @@ Dockerfile                     # two stages: uv sync --locked into /opt/venv, th
   it; alerts read the archive alone. A change to what the archive stores
   bumps `TogglArchive.SCHEMA_VERSION`, which triggers one full history
   re-fetch to fill the new fields in.
-- The image: non-root (uid 1000), no pip, nothing written outside `/tmp`
-  or a mounted volume.
 
 ## Versioning
 
-Plain SemVer: `vX.Y.Z` tags, each publishing the image as `X.Y.Z`, `X.Y` and
-`latest` on GHCR, per the [versioning standard](https://github.com/mbologna/.github/blob/main/VERSIONING.md).
+Plain SemVer: `vX.Y.Z` tags, each building and pushing the image as
+`X.Y.Z`, `X.Y` and `latest`, per the
+[versioning standard](https://github.com/mbologna/.github/blob/main/VERSIONING.md).
 
 - Never create, move or delete tags, and never edit a version number to cut
   a release: auto-release tags from the commit types (`feat` minor; `fix`,
   `perf`, `revert` patch; `!` or a `BREAKING CHANGE:` footer major).
 - Write Conventional Commit subjects; they decide the next version.
-- `version` in `pyproject.toml` is a placeholder that stays `0.0.0`: the
-  tag is the version, and the image built from it carries it in its
-  `org.opencontainers.image.version` label.
+- `version` in `pyproject.toml` is a placeholder and stays `0.0.0`; the
+  image's `org.opencontainers.image.version` label comes from the tag.
 
 ## Template
 
@@ -59,3 +70,11 @@ The skeleton comes from https://github.com/mbologna/python-app-template
 (`.copier-answers.yml`). Renovate's copier manager opens a pull request
 for each template release; resolve conflicts in favour of this project's
 code. By hand: `uvx copier update`, then `uv lock` if dependencies changed.
+To change an answer: `uvx copier update -d <question>=<value>`.
+
+`README.md` and this file are the project's after the first copy, but keep
+the template's skeleton: README's badges, then Development, Why not an
+existing tool, Versioning and Licence; here Layout, Conventions, then the
+project's own sections, Versioning and Template. The Versioning, Licence
+and Template text matches what the template renders for these answers.
+The template's `scripts/check-project-docs.py` compares them.
