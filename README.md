@@ -198,9 +198,21 @@ them.
 ## Keeping the archive in line with Toggl
 
 The hourly sync fetches the last 90 days: it adds new entries, updates edited
-ones, and removes the ones deleted in Toggl. That last step only runs after a
-complete fetch, and is refused when it would remove more than a fifth of the
-window, which looks like an API problem rather than deletions.
+ones, and marks deleted the ones Toggl no longer returns. That last step only
+runs after a complete fetch.
+
+Nothing is ever removed from the archive. An entry deleted in Toggl keeps its
+row with a `deleted_at` time; the charts, reports and API leave it out, and
+`toggl-cleanup --deleted` lists it. If Toggl returns it again, it is live
+again. Toggl has no trash, so this is the only way back from a deletion made
+there by mistake (see `--undelete` under [Cleanup](#cleanup)).
+
+Up to a fifth of a window is marked at once. A bigger batch, such as a
+deleted project or an API anomaly, waits: each entry is marked only once
+complete fetches have missed it for 20 hours. An anomaly rarely lasts that
+long; a real deletion always does. So deleting a big project reaches the
+archive within about a day. Until then the weekly cleanup message says how
+many entries are waiting.
 
 Once a day, from 03:00 local time (`ALERT_TIMEZONE`), the dashboard runs the
 same comparison over the whole history, so older edits and deletions reach the
@@ -244,6 +256,8 @@ weeks:
 toggl-cleanup                        # report only (the default)
 toggl-cleanup --rule stub --apply    # change Toggl and the archive
 toggl-cleanup --restore 20261024T210000Z
+toggl-cleanup --deleted              # archived entries deleted in Toggl
+toggl-cleanup --undelete 4123456789  # re-create them in Toggl from the archive
 ```
 
 `--since` (default: 90 days ago), `--description` (matched like the API) and `--limit`
@@ -265,6 +279,11 @@ duration back, and deleted ones are re-created with a new id. An entry whose
 delete failed (and so is still in Toggl) is skipped, not duplicated. Each change is
 one or two API calls, and they count against the same hourly quota as the
 sync; on a 402 the run waits for the quota to reset.
+
+`--undelete ID ...` re-creates entries deleted in Toggl, by whatever means,
+from the archive's copy: start, duration, description, project, tags, task and
+billable flag. Each comes back with a new id. An entry Toggl still has is
+skipped, not duplicated.
 
 ## Notifications
 

@@ -182,12 +182,30 @@ class TestSyncArchiveOnce:
         with patch.object(main, "date_range_for_granularity", return_value=("2026-07-26", "2026-10-24")):
             main._sync_archive_once()
         with closing(sqlite3.connect(db_path)) as conn, conn:
-            return sorted(r[0] for r in conn.execute("SELECT id FROM time_entries"))
+            return sorted(r[0] for r in conn.execute("SELECT id FROM live_entries"))
 
-    def test_removes_entries_deleted_in_toggl(self, tmp_path, monkeypatch):
+    def test_marks_entries_deleted_in_toggl_and_keeps_them(self, tmp_path, monkeypatch):
         kept = [_archived(i, "2026-10-01") for i in range(1, 11)]
         ids = self._sync(tmp_path, monkeypatch, [*kept, _archived(99, "2026-10-02")], kept)
         assert ids == list(range(1, 11))
+        (gone,) = TogglArchive(main._DB_PATH).entries(include_deleted=True, ids=[99])
+        assert gone["deleted_at"] is not None
+
+    def test_an_entry_toggl_returns_again_is_live_again(self, tmp_path, monkeypatch):
+        kept = [_archived(i, "2026-10-01") for i in range(1, 11)]
+        self._sync(tmp_path, monkeypatch, [*kept, _archived(99, "2026-10-02")], kept)
+        ids = self._sync(tmp_path, monkeypatch, [], [*kept, _archived(99, "2026-10-02")])
+        assert 99 in ids
+
+    def test_a_big_batch_is_marked_once_missing_for_a_day(self, tmp_path, monkeypatch):
+        archived = [_archived(i, "2026-10-01") for i in range(1, 11)]
+        # 3 of 10 missing: over 20%, so held at first...
+        assert self._sync(tmp_path, monkeypatch, archived, archived[:7]) == list(range(1, 11))
+        # ...and marked once they have been missing for _CONFIRM_MISSING_HOURS.
+        later = main.datetime.now(tz=main.UTC) + timedelta(hours=main._CONFIRM_MISSING_HOURS + 1)
+        with patch.object(main, "datetime", wraps=main.datetime) as fake:
+            fake.now.return_value = later
+            assert self._sync(tmp_path, monkeypatch, [], archived[:7]) == list(range(1, 8))
 
     def test_keeps_entries_outside_the_window_and_on_its_first_day(self, tmp_path, monkeypatch):
         kept = [_archived(i, "2026-10-01") for i in range(1, 11)]
@@ -204,7 +222,7 @@ class TestSyncArchiveOnce:
         archived = [_archived(i, "2026-10-01") for i in range(1, 11)]
         assert self._sync(tmp_path, monkeypatch, archived, []) == list(range(1, 11))
 
-    def test_refuses_to_remove_a_large_share_of_the_window(self, tmp_path, monkeypatch):
+    def test_holds_a_large_share_of_the_window(self, tmp_path, monkeypatch):
         archived = [_archived(i, "2026-10-01") for i in range(1, 11)]
         ids = self._sync(tmp_path, monkeypatch, archived, archived[:7])
         assert ids == list(range(1, 11))

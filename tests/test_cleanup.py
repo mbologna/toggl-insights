@@ -222,7 +222,7 @@ class FakeWriter:
 
     def create_entry(self, original):
         self.next_id += 1
-        self.calls.append(("create", original["id"]))
+        self.calls.append(("create", original.get("id")))
         return {**original, "id": self.next_id}
 
     def _logged(self) -> list[dict]:
@@ -303,6 +303,38 @@ class TestApplyAndRestore:
         archive, log, writer = self._setup(tmp_path, [])
         with pytest.raises(SystemExit, match="No changes"):
             cleanup.restore("nope", writer, archive, log)
+
+
+class TestDeletedEntries:
+    def _archive(self, tmp_path):
+        archive = TogglArchive(str(tmp_path / "toggl.db"))
+        rows = [{**_row(1, "2026-06-01", 1800), "tag_ids": [3]}, _row(2, "2026-06-02", 600)]
+        archive.upsert(rows)
+        archive.mark_deleted([1])
+        return archive
+
+    def test_list(self, tmp_path):
+        out = cleanup.list_deleted(self._archive(tmp_path))
+        assert out.splitlines()[0].startswith("1 archived entries deleted in Toggl")
+        assert out.splitlines()[1].startswith("  #1  2026-06-01T10:00  30m  Yoga  (deleted ")
+        assert cleanup.list_deleted(TogglArchive(str(tmp_path / "empty.db"))) == "No archived entry is marked deleted."
+
+    def test_undelete_recreates_from_the_archive(self, tmp_path):
+        archive = self._archive(tmp_path)
+        writer = FakeWriter({}, BackupLog(str(tmp_path / "backup.jsonl")))
+        assert cleanup.undelete([1], writer, archive) == 1
+        assert writer.calls == [("create", None)]
+        recreated = [e for e in archive.entries() if e["id"] > 9000]
+        assert [(e["start_iso"], e["duration_secs"], e["tag_ids"]) for e in recreated] == [
+            ("2026-06-01T10:00:00+02:00", 1800, [3])
+        ]
+
+    def test_undelete_skips_what_toggl_still_has_and_rejects_live_ids(self, tmp_path):
+        archive = self._archive(tmp_path)
+        writer = FakeWriter({1: {"id": 1}}, BackupLog(str(tmp_path / "backup.jsonl")))
+        assert cleanup.undelete([1], writer, archive) == 0
+        with pytest.raises(SystemExit, match="#2"):
+            cleanup.undelete([2], writer, archive)
 
 
 class TestWithinBudget:
@@ -411,15 +443,19 @@ class TestRunScheduled:
     def test_history_corrections_alone_are_worth_a_message(self, tmp_path, monkeypatch):
         checks = ({"complete": True, "added": 3, "removed": 1}, {"complete": True, "updated": 2}, {"complete": False})
         ((_, lines),) = self._run(tmp_path, monkeypatch, [], history_checks=checks)
-        assert lines == ["History vs Toggl: 3 added, 2 updated, 1 removed this week"]
+        assert lines == ["History vs Toggl: 3 added, 2 updated, 1 deleted this week"]
 
     def test_no_complete_history_check_is_reported(self, tmp_path, monkeypatch):
         ((_, lines),) = self._run(tmp_path, monkeypatch, [], history_checks=({"complete": False},))
         assert lines == ["History vs Toggl: no complete check in the last 7 days"]
 
-    def test_refused_removal_is_reported(self, tmp_path, monkeypatch):
-        ((_, lines),) = self._run(tmp_path, monkeypatch, [], history_checks=({"complete": True, "refused": 40},))
-        assert lines[0].startswith("History vs Toggl: Toggl no longer returns 40 archived entries")
+    def test_held_removals_are_reported_from_the_latest_check(self, tmp_path, monkeypatch):
+        checks = ({"complete": True, "refused": 40}, {"complete": True, "refused": 40, "removed": 40})
+        ((_, lines),) = self._run(tmp_path, monkeypatch, [], history_checks=checks)
+        assert lines == [
+            "History vs Toggl: 0 added, 0 updated, 40 deleted this week; 40 more gone from Toggl, "
+            "too many at once: marked deleted once missing for a day"
+        ]
 
     def test_unexpected_error_is_reported_with_the_undo(self, tmp_path, monkeypatch):
         stubs = [_row(1, "2026-06-23", 20), _row(2, "2026-06-24", 20)]
