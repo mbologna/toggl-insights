@@ -39,6 +39,7 @@ dev = [
     "pytest-mock>=3.12.0",
     "httpx2>=0.1.0",
     "ruff>=0.17.0",
+    "types-requests>=2.33.0.20261030",
 ]
 
 [tool.uv]

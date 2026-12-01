@@ -66,7 +66,7 @@ class TogglReportsClient:
         floor — only a 366-day span per request, enforced by the caller. Both
         dates are inclusive and start_date must be before end_date.
         """
-        body = {"start_date": start_date, "end_date": end_date, "page_size": REPORTS_PAGE_SIZE}
+        body: dict[str, str | int] = {"start_date": start_date, "end_date": end_date, "page_size": REPORTS_PAGE_SIZE}
 
         for attempt in range(RATE_LIMIT_MAX_RETRIES + 1):
             try:
