@@ -34,6 +34,7 @@ repos:
         # so newer syntax isn't a parse error.
         language_version: python3.15
         args: [--ignore-missing-imports]
+        # The app calls the Toggl API with requests (the template's apps don't).
         additional_dependencies:
           - types-requests
 
