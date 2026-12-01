@@ -790,7 +790,7 @@ def _words(text: str) -> str:
 
 def match_descriptions(query: str, descriptions: Iterable[str]) -> list[str]:
     """Descriptions matching query, ignoring case, emoji and punctuation, so
-    "weight cardio training" (or just "cardio") finds "🏋️‍♂️ Weight + cardio training".
+    "morning yoga" (or just "yoga") finds "🧘 Morning yoga!".
     A description equal to the query that way wins over ones merely containing it."""
     needle = _words(query)
     candidates = set(descriptions)
