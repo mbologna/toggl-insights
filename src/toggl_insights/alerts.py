@@ -91,8 +91,8 @@ def _rolling_monthly_avg(entries: list[dict], today: date, months: int = 3) -> f
 
 
 # Seconds the Apprise POST may wait to connect and for each read. Generous
-# because the path to a second Apprise server may cross clusters over a
-# Tailscale link that goes cold between infrequent alert runs.
+# because the path to a fallback Apprise server may cross a VPN link that
+# goes cold between infrequent alert runs.
 _APPRISE_TIMEOUT = float(os.environ.get("APPRISE_TIMEOUT", "15"))
 # Seconds before the one retry of an Apprise URL.
 _APPRISE_RETRY_WAIT_SECONDS = 1

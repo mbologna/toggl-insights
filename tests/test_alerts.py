@@ -113,7 +113,7 @@ class TestSendAlert:
         assert ok.calls == [("/notify/toggl", "application/json", {"title": "t", "body": "line\ntwo", "type": "info"})]
 
     def test_timeout_is_generous_and_covers_the_connect(self):
-        # Must tolerate a cold cross-cluster WireGuard connect (was 3.05s).
+        # Must tolerate a cold VPN connect to a fallback server (was 3.05s).
         assert alerts._APPRISE_TIMEOUT >= 10
         assert _apprise_api_url("http://apprise:8000/notify/toggl", 15.0) == (
             "apprise://apprise:8000/toggl?method=json&version=1&retry=1&wait=1&cto=15&rto=15"

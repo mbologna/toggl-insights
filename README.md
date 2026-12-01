@@ -88,7 +88,7 @@ charts and reports list the active projects.
 | `ALERT_STALE_HOURS` | no | `6` | alerts | Hours without a complete sync with Toggl after which the alerts say the archive is stale |
 | `ALERT_DRY_RUN` | no | — | alerts | Log alerts instead of sending them (cooldowns still update) |
 | `ALERT_TIMEZONE` | no | `UTC` | all | What "today" is, and the hour of the daily history check (03:00). Entry days and hours follow the offsets in Toggl's own timestamps, i.e. your Toggl profile's timezone |
-| `APPRISE_TIMEOUT` | no | `15` | alerts | Seconds each Apprise POST may wait to connect and for each read; generous for a cold cross-cluster Tailscale path between infrequent alert runs |
+| `APPRISE_TIMEOUT` | no | `15` | alerts | Seconds each Apprise POST may wait to connect and for each read; generous for a fallback server behind a VPN link that goes cold between infrequent alert runs |
 | `CLEANUP_STUB_RATIO` / `CLEANUP_STUB_MIN_SECS` | no | `0.10` / `60` | cleanup | An entry shorter than this share of its activity's median, or than this many seconds, is a stub |
 | `CLEANUP_DAILY_RATIO` / `CLEANUP_DAILY_MIN_DAYS` | no | `0.9` / `8` | cleanup | An activity is once a day (same-day entries get merged) when at least this share of its days, over at least this many days in 12 weeks, have a single entry |
 | `CLEANUP_LONG_RATIO` / `CLEANUP_LONG_MIN_SECS` | no | `3` / `7200` | cleanup | An entry longer than both is reported as a forgotten timer |
