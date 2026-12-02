@@ -48,4 +48,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 USER 1000:1000
 EXPOSE 8080
-ENTRYPOINT ["toggl-insights"]
+# Several programs: toggl-insights by default, and a deployment's command
+# (or `docker run <image> <script>`) picks another from [project.scripts].
+CMD ["toggl-insights"]
