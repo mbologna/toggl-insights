@@ -28,11 +28,9 @@ Dockerfile                     # two stages: uv sync --locked into /opt/venv, th
   `uvx copier update --defaults --vcs-ref=:current: -d coverage_fail_under=N`.
 - Dependencies: `uv add <pkg>`; uv.lock is committed and the image installs
   it with `--locked`. `exclude-newer` keeps releases younger than 7 days out.
-- Type stubs (`types-requests` and the like) go in the `dev` group,
-  `uv add --dev <stubs>`, for the template's pre-commit hooks that run
-  ruff, mypy and bandit in the project's environment (`uv run`). Until
-  those reach this project, the mypy hook also lists `types-requests` in
-  its `additional_dependencies`.
+- The pre-commit hooks run ruff, mypy and bandit in the project's
+  environment (`uv run`): type stubs (`types-requests` and the like) go in
+  the `dev` group, `uv add --dev <stubs>`.
 - Notifications go through `alerts._send_alert()` (the apprise library) with
   the `APPRISE_URL` environment variable: one URL or several space-separated
   ones, each its own priority group, tried in order and retried once before
