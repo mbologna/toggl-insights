@@ -5,7 +5,7 @@ Toggl time tracking dashboard and trend alerts. User-facing docs: `README.md`.
 ## Layout
 
 ```
-src/toggl_insights/main.py     # FastAPI dashboard + background sync; console script toggl-insights (the image's entry point)
+src/toggl_insights/main.py     # FastAPI dashboard + background sync; console script toggl-insights (the image's default command)
 src/toggl_insights/alerts.py   # scheduled Apprise reports; console script toggl-alerts --digest|--monthly|--session-gap
 src/toggl_insights/cleanup.py  # spurious-entry cleanup; console script toggl-cleanup
 src/toggl_insights/toggl.py    # Reports API client and the SQLite archive
@@ -28,11 +28,9 @@ Dockerfile                     # two stages: uv sync --locked into /opt/venv, th
   `uvx copier update --defaults --vcs-ref=:current: -d coverage_fail_under=N`.
 - Dependencies: `uv add <pkg>`; uv.lock is committed and the image installs
   it with `--locked`. `exclude-newer` keeps releases younger than 7 days out.
-- Type stubs (`types-requests` and the like) go in the `dev` group,
-  `uv add --dev <stubs>`, for the template's pre-commit hooks that run
-  ruff, mypy and bandit in the project's environment (`uv run`). Until
-  those reach this project, the mypy hook also lists `types-requests` in
-  its `additional_dependencies`.
+- The pre-commit hooks run ruff, mypy and bandit in the project's
+  environment (`uv run`): type stubs (`types-requests` and the like) go in
+  the `dev` group, `uv add --dev <stubs>`.
 - Notifications go through `alerts._send_alert()` (the apprise library) with
   the `APPRISE_URL` environment variable: one URL or several space-separated
   ones, each its own priority group, tried in order and retried once before
@@ -40,6 +38,11 @@ Dockerfile                     # two stages: uv sync --locked into /opt/venv, th
   matters.
 - The image: non-root (uid 1000), no pip, nothing written outside `/tmp`
   or a mounted volume.
+- One program in the image is its `ENTRYPOINT`, and flags go in the
+  container's arguments. With several programs the image has a default
+  `CMD`, or none, and a deployment's command picks one: this image's `CMD`
+  is `toggl-insights`, and each CronJob's `command:` names `toggl-alerts`
+  or `toggl-cleanup`.
 
 ## Archive and Toggl access
 

@@ -23,7 +23,7 @@ dependencies = [
 ]
 
 [project.scripts]
-# The dashboard (the image's entry point), the scheduled alerts and the
+# The dashboard (the image's default command), the scheduled alerts and the
 # entry cleanup.
 toggl-insights = "toggl_insights.main:serve"
 toggl-alerts = "toggl_insights.alerts:main"

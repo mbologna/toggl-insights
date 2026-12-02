@@ -1,7 +1,7 @@
 # Copier's record of this project's template answers. Don't edit by hand:
 # `copier update` (or Renovate's copier manager) reads it to apply
 # template changes.
-_commit: v2.1.0
+_commit: v2.1.1
 _src_path: https://github.com/mbologna/python-app-template.git
 author: Michele Bologna
 base_variant: slim
@@ -9,7 +9,7 @@ build_packages: ''
 codecov: false
 coverage_fail_under: 94
 description: Toggl time tracking dashboard and trend alerts
-entrypoint: entrypoint
+entrypoint: cmd
 forge: github
 image_platforms: ''
 image_uid: 1000
