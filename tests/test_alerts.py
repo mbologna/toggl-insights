@@ -27,6 +27,7 @@ from toggl_insights.alerts import (
     _send_alert,
     _shift_month,
     _week_label,
+    _year_ago_monday,
     run_monthly_report,
     run_session_gap_alerts,
     run_weekly_digest,
@@ -595,6 +596,11 @@ class TestLabels:
     def test_week_label_across_years(self):
         assert _week_label(date(2025, 12, 29)) == "29 Dec 2025 – 4 Jan 2026"
 
+    def test_week_label_with_year(self):
+        assert _week_label(date(2026, 10, 5), with_year=True) == "5–11 Oct 2026"
+        assert _week_label(date(2026, 9, 28), with_year=True) == "28 Sep – 4 Oct 2026"
+        assert _week_label(date(2025, 12, 29), with_year=True) == "29 Dec 2025 – 4 Jan 2026"
+
     def test_rate_drops_trailing_zero(self):
         assert _rate(2.8) == "2.8"
         assert _rate(18.0) == "18"
@@ -719,6 +725,36 @@ class TestWeeklyDigestFormat:
         ]
         assert not any("Some documentary" in ln for ln in lines)
 
+    def test_same_week_a_year_ago(self, monkeypatch):
+        # 22 Jun 2025 is a Sunday, so the week a year ago starts Mon 23 Jun 2025.
+        projects = [{"id": 1, "name": "Fitness"}, {"id": 2, "name": "Old", "active": False}]
+        entries = {
+            1: [*self._weekly(7200, 7200), _entry("2025-06-24T10:00:00Z", 10800)],
+            2: [_entry("2025-06-25T10:00:00Z", 5400), _entry("2025-06-30T10:00:00Z", 3600)],
+        }
+
+        sent, archive = _run_entrypoint(monkeypatch, run_weekly_digest, self._TODAY, projects, entries)
+
+        lines = sent[0][1]
+        start = lines.index("A year ago (23–29 Jun 2025):")
+        assert lines[start:] == [
+            "A year ago (23–29 Jun 2025):",
+            "• Fitness: 3.0 h",
+            "• Old: 1.5 h",
+            "Total: 4.5 h",
+            "",
+            "% vs average of the previous 4 weeks",
+        ]
+        archive.get_projects.assert_any_call(include_archived=True)
+
+    def test_no_year_ago_block_when_nothing_then(self, monkeypatch):
+        projects = [{"id": 1, "name": "Fitness"}]
+        entries = {1: self._weekly(7200, 7200)}
+
+        sent, _ = _run_entrypoint(monkeypatch, run_weekly_digest, self._TODAY, projects, entries)
+
+        assert not any(line.startswith("A year ago") for line in sent[0][1])
+
 
 class TestRunMonthlyReport:
     # Today = 2026-07-01 → reports June; sparklines cover Jan–Jun
@@ -840,6 +876,25 @@ class TestRunSessionGapAlerts:
     def test_no_recurring_activities(self, monkeypatch):
         sent, _ = _run_entrypoint(monkeypatch, run_session_gap_alerts, self._TODAY, described=[])
         assert sent == []
+
+
+class TestYearAgoMonday:
+    def test_already_a_monday(self):
+        assert _year_ago_monday(date(2026, 12, 1)) == date(2025, 12, 1)
+
+    def test_back_to_the_nearest_monday(self):
+        assert _year_ago_monday(date(2026, 12, 4)) == date(2025, 12, 1)  # Thu
+
+    def test_forward_to_the_nearest_monday(self):
+        assert _year_ago_monday(date(2026, 12, 5)) == date(2025, 12, 8)  # Fri
+        assert _year_ago_monday(date(2026, 11, 30)) == date(2025, 12, 1)  # Sun
+
+    def test_29_february(self):
+        assert _year_ago_monday(date(2028, 2, 29)) == date(2027, 3, 1)  # 28 Feb 2027 is a Sunday
+
+    def test_several_years_back(self):
+        assert _year_ago_monday(date(2026, 11, 30), years=2) == date(2024, 12, 2)
+        assert _year_ago_monday(date(2026, 11, 30), years=3) == date(2023, 11, 27)
 
 
 class TestEntrypointDispatch:

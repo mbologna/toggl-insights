@@ -314,6 +314,17 @@ Recurring:
 Projects with a `TOGGL_WEEKLY_TARGETS` entry get `· target 5.0 h` with ✓ when
 met, or ⚠ when over by more than `OVER_TARGET_THRESHOLD`.
 
+Before the last line, the digest adds the same week a year earlier when
+anything was tracked then: hours per project, archived projects included,
+and the total.
+
+```
+A year ago (23–29 Jun 2025):
+• Fitness: 3.0 h
+• Old project: 1.5 h
+Total: 4.5 h
+```
+
 Both reports also get a "By tag:" section, before "Recurring:", when anything
 in the period is tagged. It lists the 8 tags with the most hours, compared with
 the same baseline as the projects. Untagged time is left out. An entry with

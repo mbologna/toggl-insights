@@ -225,14 +225,37 @@ def _day_month(d: date) -> str:
     return f"{d.day} {d:%b}"
 
 
-def _week_label(week_start: date) -> str:
-    """Week range label: 5–11 Oct, 29 Sep – 5 Oct, or 29 Dec 2025 – 4 Jan 2026."""
+def _week_label(week_start: date, with_year: bool = False) -> str:
+    """Week range label: 5–11 Oct, 29 Sep – 5 Oct, or 29 Dec 2025 – 4 Jan 2026.
+    with_year adds the year to the first two forms (5–11 Oct 2025)."""
     week_end = week_start + timedelta(days=6)
     if week_start.year != week_end.year:
         return f"{_day_month(week_start)} {week_start.year} – {_day_month(week_end)} {week_end.year}"
+    year = f" {week_end.year}" if with_year else ""
     if week_start.month != week_end.month:
-        return f"{_day_month(week_start)} – {_day_month(week_end)}"
-    return f"{week_start.day}–{_day_month(week_end)}"
+        return f"{_day_month(week_start)} – {_day_month(week_end)}{year}"
+    return f"{week_start.day}–{_day_month(week_end)}{year}"
+
+
+def _year_ago_monday(day: date, years: int = 1) -> date:
+    """The Monday nearest the same date `years` before `day` (29 Feb counts as
+    28 Feb): weekdays line up, and the dates drift at most 3 days however far
+    back, where a 52-week shift drifts a day or so a year."""
+    try:
+        anchor = day.replace(year=day.year - years)
+    except ValueError:
+        anchor = day.replace(year=day.year - years, day=28)
+    weekday = anchor.weekday()
+    return anchor - timedelta(days=weekday) if weekday <= 3 else anchor + timedelta(days=7 - weekday)
+
+
+def _hours_by_project(
+    project_entries: list[tuple[str, list[dict]]], start: date, end: date
+) -> list[tuple[str, float, list[dict]]]:
+    """(name, hours, entries) of the projects with hours on days start..end (end
+    excluded), most hours first."""
+    rows = [(name, _hours_between(entries, start, end), entries) for name, entries in project_entries]
+    return sorted((r for r in rows if r[1]), key=lambda r: (-r[1], r[0]))
 
 
 def _shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
@@ -320,6 +343,23 @@ def _digest_recurring_lines(by_description: dict[str, list[dict]], week_start: d
     return lines
 
 
+def _digest_year_ago_lines(archive: TogglArchive, week_start: date) -> list[str]:
+    """The same week a year earlier: hours per project, archived ones included,
+    and the total. Empty when nothing was tracked then."""
+    start = _year_ago_monday(week_start)
+    projects = archive.get_projects(include_archived=True)
+    rows = _hours_by_project(
+        [(p["name"], archive.get_entries(p["id"])) for p in projects], start, start + timedelta(days=7)
+    )
+    if not rows:
+        return []
+    return [
+        f"A year ago ({_week_label(start, with_year=True)}):",
+        *[f"• {name}: {hours:.1f} h" for name, hours, _ in rows],
+        f"Total: {sum(r[1] for r in rows):.1f} h",
+    ]
+
+
 def run_weekly_digest() -> None:
     """Summarise the last completed ISO week: hours per project against the 4 weeks
     before it and any weekly target, plus every recurring activity.
@@ -384,6 +424,9 @@ def run_weekly_digest() -> None:
     )
     if recurring:
         lines += ["", "Recurring:", *_digest_recurring_lines(recurring, week_start)]
+    year_ago = _digest_year_ago_lines(archive, week_start)
+    if year_ago:
+        lines += ["", *year_ago]
     lines += ["", "% vs average of the previous 4 weeks"]
 
     _send_alert(apprise_url, f"Week {_week_label(week_start)}", lines)
