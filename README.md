@@ -50,9 +50,9 @@ monthly reports, and a nudge when a habit lapses, through [Apprise](https://gith
    │    (hourly 90-day sync +     │   │   toggl-alerts)              │
    │    a daily full-history      │   │  - weekly digest             │
    │    check against Toggl)      │   │  - monthly report            │
-   │  - /api/data, /api/heatmap,  │   │  - session-gap nudge         │
-   │    /api/hours, /api/sessions,│   └───────────────┬──────────────┘
-   │    /api/tags, /api/export    │                   │
+   │  - /api/data, /api/heatmap,  │   │  - past-years look back      │
+   │    /api/hours, /api/sessions,│   │  - session-gap nudge         │
+   │    /api/tags, /api/export    │   └───────────────┬──────────────┘
    │    and /health               │                   │
    │  - serves the dashboard      │                   │
    └──────────────────────────────┘                   │
@@ -134,6 +134,7 @@ least once) against the same DB file first, or the archive will just be empty:
 ```bash
 uv run toggl-alerts --digest       # weekly digest (last completed ISO week)
 uv run toggl-alerts --monthly      # monthly report (last completed month)
+uv run toggl-alerts --year-ago     # this week in past years
 uv run toggl-alerts --session-gap  # lapsed-routine nudge
 ```
 
@@ -292,7 +293,7 @@ in Toggl, with their `deleted_at`.
 
 ## Notifications
 
-Two periodic reports plus one nudge. Changes under 5% are left out; ↑/↓ marks
+Two periodic reports, a look back at past years and one nudge. Changes under 5% are left out; ↑/↓ marks
 a change beyond `TREND_ALERT_THRESHOLD` (or the per-project override).
 
 **Weekly digest** (`--digest`, Monday morning) — the last completed ISO week:
@@ -314,6 +315,17 @@ Recurring:
 Projects with a `TOGGL_WEEKLY_TARGETS` entry get `· target 5.0 h` with ✓ when
 met, or ⚠ when over by more than `OVER_TARGET_THRESHOLD`.
 
+Before the last line, the digest adds the same week a year earlier when
+anything was tracked then: hours per project, archived projects included,
+and the total.
+
+```
+A year ago (23–29 Jun 2025):
+• Fitness: 3.0 h
+• Old project: 1.5 h
+Total: 4.5 h
+```
+
 Both reports also get a "By tag:" section, before "Recurring:", when anything
 in the period is tagged. It lists the 8 tags with the most hours, compared with
 the same baseline as the projects. Untagged time is left out. An entry with
@@ -332,6 +344,29 @@ Recurring:
 • Spanish: 4× (0.9/wk)  ▅▅▅▅▅▅ · avg 30m
 
 % vs average of the previous 3 months · bars = last 6 months
+```
+
+**This week in past years** (`--year-ago`, Monday morning) — the week ahead,
+Monday to Sunday, in each past year the archive covers. Each year's week
+starts on the Monday nearest the same date, so the weekdays line up. It lists
+hours per project, archived ones included, next to the average of the last 4
+weeks, then the 8 activities with the most time that week. "since dropped"
+marks a routine of that time not tracked in the last 8 weeks; "first time"
+marks an activity first tracked that week and kept up for at least 4 weeks.
+Years with nothing tracked are left out, and with none at all nothing is sent.
+
+```
+This week in past years
+1–7 Dec 2025:
+• Moving house: 9.5 h (now none)
+• Fitness: 2.0 h (now 1.0 h/wk)
+Activities:
+• Moving house: 5× · 9h 30m
+• Spanish: 2× · 1h 30m · since dropped, last 14 Mar
+• Bouldering: 1× · 1h 15m · first time
+
+27 Nov – 3 Dec 2023:
+• Fitness: 2.0 h (now 1.0 h/wk)
 ```
 
 **Lapsed routines** (`--session-gap`, daily) — a current routine that's gone

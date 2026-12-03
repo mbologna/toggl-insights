@@ -1,8 +1,9 @@
-"""Scheduled Apprise notifications: periodic aggregate reports plus one nudge.
+"""Scheduled Apprise notifications: periodic aggregate reports, a look back and one nudge.
 
 Usage:
     toggl-alerts --digest       # weekly digest of the last completed ISO week (run Monday morning)
     toggl-alerts --monthly      # monthly report of the last completed month (run on the 1st)
+    toggl-alerts --year-ago     # the week ahead in past years (run Monday morning)
     toggl-alerts --session-gap  # nudge when a recurring activity has lapsed (run daily)
 """
 
@@ -25,6 +26,7 @@ from toggl_insights.toggl import (
     entry_day,
     format_duration,
     ignored_tag_ids,
+    load_ignored_descriptions,
     local_today,
     local_tz,
     number_map_env,
@@ -185,10 +187,10 @@ def _alert_if_stale(archive: TogglArchive, apprise_url: str) -> None:
         archive.mark_alerted("stale_archive", [0])
 
 
-def _projects(archive: TogglArchive, apprise_url: str) -> list[dict]:
+def _projects(archive: TogglArchive, apprise_url: str, include_archived: bool = False) -> list[dict]:
     """The archive's projects, after raising the stale-archive meta-alert if due."""
     _alert_if_stale(archive, apprise_url)
-    projects = archive.get_projects()
+    projects = archive.get_projects(include_archived=include_archived)
     if not projects:
         logger.warning("No projects in the archive.")
     return projects
@@ -225,14 +227,37 @@ def _day_month(d: date) -> str:
     return f"{d.day} {d:%b}"
 
 
-def _week_label(week_start: date) -> str:
-    """Week range label: 5–11 Oct, 29 Sep – 5 Oct, or 29 Dec 2025 – 4 Jan 2026."""
+def _week_label(week_start: date, with_year: bool = False) -> str:
+    """Week range label: 5–11 Oct, 29 Sep – 5 Oct, or 29 Dec 2025 – 4 Jan 2026.
+    with_year adds the year to the first two forms (5–11 Oct 2025)."""
     week_end = week_start + timedelta(days=6)
     if week_start.year != week_end.year:
         return f"{_day_month(week_start)} {week_start.year} – {_day_month(week_end)} {week_end.year}"
+    year = f" {week_end.year}" if with_year else ""
     if week_start.month != week_end.month:
-        return f"{_day_month(week_start)} – {_day_month(week_end)}"
-    return f"{week_start.day}–{_day_month(week_end)}"
+        return f"{_day_month(week_start)} – {_day_month(week_end)}{year}"
+    return f"{week_start.day}–{_day_month(week_end)}{year}"
+
+
+def _year_ago_monday(day: date, years: int = 1) -> date:
+    """The Monday nearest the same date `years` before `day` (29 Feb counts as
+    28 Feb): weekdays line up, and the dates drift at most 3 days however far
+    back, where a 52-week shift drifts a day or so a year."""
+    try:
+        anchor = day.replace(year=day.year - years)
+    except ValueError:
+        anchor = day.replace(year=day.year - years, day=28)
+    weekday = anchor.weekday()
+    return anchor - timedelta(days=weekday) if weekday <= 3 else anchor + timedelta(days=7 - weekday)
+
+
+def _hours_by_project(
+    project_entries: list[tuple[str, list[dict]]], start: date, end: date
+) -> list[tuple[str, float, list[dict]]]:
+    """(name, hours, entries) of the projects with hours on days start..end (end
+    excluded), most hours first."""
+    rows = [(name, _hours_between(entries, start, end), entries) for name, entries in project_entries]
+    return sorted((r for r in rows if r[1]), key=lambda r: (-r[1], r[0]))
 
 
 def _shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
@@ -320,6 +345,23 @@ def _digest_recurring_lines(by_description: dict[str, list[dict]], week_start: d
     return lines
 
 
+def _digest_year_ago_lines(archive: TogglArchive, week_start: date) -> list[str]:
+    """The same week a year earlier: hours per project, archived ones included,
+    and the total. Empty when nothing was tracked then."""
+    start = _year_ago_monday(week_start)
+    projects = archive.get_projects(include_archived=True)
+    rows = _hours_by_project(
+        [(p["name"], archive.get_entries(p["id"])) for p in projects], start, start + timedelta(days=7)
+    )
+    if not rows:
+        return []
+    return [
+        f"A year ago ({_week_label(start, with_year=True)}):",
+        *[f"• {name}: {hours:.1f} h" for name, hours, _ in rows],
+        f"Total: {sum(r[1] for r in rows):.1f} h",
+    ]
+
+
 def run_weekly_digest() -> None:
     """Summarise the last completed ISO week: hours per project against the 4 weeks
     before it and any weekly target, plus every recurring activity.
@@ -384,6 +426,9 @@ def run_weekly_digest() -> None:
     )
     if recurring:
         lines += ["", "Recurring:", *_digest_recurring_lines(recurring, week_start)]
+    year_ago = _digest_year_ago_lines(archive, week_start)
+    if year_ago:
+        lines += ["", *year_ago]
     lines += ["", "% vs average of the previous 4 weeks"]
 
     _send_alert(apprise_url, f"Week {_week_label(week_start)}", lines)
@@ -484,6 +529,112 @@ def run_monthly_report() -> None:
 
 
 # ---------------------------------------------------------------------------
+# The week ahead in past years
+# ---------------------------------------------------------------------------
+
+# Most activities a year's section lists, by time; marked ones are listed beyond it.
+_TOP_ACTIVITIES = 8
+
+
+def _past_day(d: date, today: date) -> str:
+    """14 Mar, or 14 Mar 2025 outside today's year."""
+    return _day_month(d) if d.year == today.year else f"{_day_month(d)} {d.year}"
+
+
+def _activity_lines(described: list[dict], start: date, end: date, today: date, archive_start: date) -> list[str]:
+    """One line per activity tracked on days start..end (end excluded): count and
+    total time, most time first, TOGGL_IGNORED_DESCRIPTIONS left out. The top
+    _TOP_ACTIVITIES, plus any beyond them with a mark: "since dropped" for a
+    routine of that week (recurring as of then) not tracked for the current
+    routine's 8 weeks, "first time" when its first entry fell in that week and
+    it went on to be tracked in at least 4 distinct weeks, so a one-off isn't
+    one (nor anything within 8 weeks of the archive's start, where everything
+    would look new)."""
+    ignored = load_ignored_descriptions()
+    weeks, min_weeks = CURRENT_ROUTINE[0]
+    window = timedelta(weeks=weeks)
+    first: dict[str, date] = {}
+    last: dict[str, date] = {}
+    iso_weeks: dict[str, set[tuple[int, int]]] = {}
+    week: dict[str, list[dict]] = {}
+    for entry in described:
+        description, day = entry["description"], entry_day(entry)
+        first[description] = min(first.get(description, day), day)
+        last[description] = max(last.get(description, day), day)
+        iso_weeks.setdefault(description, set()).add(day.isocalendar()[:2])
+        if start <= day < end and description not in ignored:
+            week.setdefault(description, []).append(entry)
+    routines = set(recurring_descriptions(described, end - timedelta(days=1), CURRENT_ROUTINE))
+
+    rows = []
+    for description, entries in week.items():
+        stats = session_stats(entries)
+        mark = ""
+        if description in routines and last[description] <= today - window:
+            mark = f"since dropped, last {_past_day(last[description], today)}"
+        elif (
+            first[description] >= start and len(iso_weeks[description]) >= min_weeks and archive_start <= start - window
+        ):
+            mark = "first time"
+        rows.append((stats["total_secs"], description, stats["count"], mark))
+    rows.sort(key=lambda r: (-r[0], r[1]))
+    return [
+        " · ".join(p for p in (f"• {description}: {count}× · {format_duration(total)}", mark) if p)
+        for rank, (total, description, count, mark) in enumerate(rows)
+        if rank < _TOP_ACTIVITIES or mark
+    ]
+
+
+def run_year_ago() -> None:
+    """The week ahead (Monday to Sunday) in each past year the archive covers:
+    hours per project, archived ones included, against the current weekly
+    average, and the activities tracked, marking routines since dropped and
+    firsts. Years with nothing tracked are left out. Run on Monday morning."""
+    apprise_url = os.environ["APPRISE_URL"]
+
+    archive = _archive()
+    today = local_today()
+
+    projects = _projects(archive, apprise_url, include_archived=True)
+    earliest = archive.get_earliest_entry_time()
+    if not projects or not earliest:
+        return
+
+    archive_start = parse_iso(earliest).date()
+    week_start = today - timedelta(days=today.weekday())
+    project_entries = [(p["name"], archive.get_entries(p["id"])) for p in projects]
+    described = archive.get_described_entries(since="")
+
+    # (years back, section lines)
+    sections: list[tuple[int, list[str]]] = []
+    years = 1
+    while (start := _year_ago_monday(week_start, years)) + timedelta(days=7) > archive_start:
+        end = start + timedelta(days=7)
+        label = _week_label(start, with_year=True)
+        lines = []
+        for name, hours, entries in _hours_by_project(project_entries, start, end):
+            now = _rolling_weekly_avg(entries, today)
+            lines.append(f"• {name}: {hours:.1f} h (now {f'{now:.1f} h/wk' if now >= 0.05 else 'none'})")
+        logger.info("%s: %d project(s) with hours", label, len(lines))
+        activities = _activity_lines(described, start, end, today, archive_start)
+        if activities:
+            lines += ["Activities:", *activities]
+        if lines:
+            sections.append((years, [f"{label}:", *lines]))
+        years += 1
+
+    if not sections:
+        logger.info("Nothing tracked in this week in past years — skipping.")
+        return
+
+    title = "This week a year ago" if [y for y, _ in sections] == [1] else "This week in past years"
+    lines = sections[0][1]
+    for _, section in sections[1:]:
+        lines += ["", *section]
+    _send_alert(apprise_url, title, lines)
+
+
+# ---------------------------------------------------------------------------
 # Lapsed routines
 # ---------------------------------------------------------------------------
 
@@ -562,6 +713,7 @@ def run_session_gap_alerts() -> None:
 _ENTRYPOINTS = {
     "--digest": run_weekly_digest,
     "--monthly": run_monthly_report,
+    "--year-ago": run_year_ago,
     "--session-gap": run_session_gap_alerts,
 }
 

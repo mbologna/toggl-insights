@@ -6,7 +6,7 @@ Toggl time tracking dashboard and trend alerts. User-facing docs: `README.md`.
 
 ```
 src/toggl_insights/main.py     # FastAPI dashboard + background sync; console script toggl-insights (the image's default command)
-src/toggl_insights/alerts.py   # scheduled Apprise reports; console script toggl-alerts --digest|--monthly|--session-gap
+src/toggl_insights/alerts.py   # scheduled Apprise reports; console script toggl-alerts --digest|--monthly|--year-ago|--session-gap
 src/toggl_insights/cleanup.py  # spurious-entry cleanup; console script toggl-cleanup
 src/toggl_insights/toggl.py    # Reports API client and the SQLite archive
 src/toggl_insights/templates/  # the dashboard page (package data)
