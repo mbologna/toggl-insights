@@ -31,6 +31,7 @@ from toggl_insights.alerts import (
     run_monthly_report,
     run_session_gap_alerts,
     run_weekly_digest,
+    run_year_ago,
 )
 from toggl_insights.toggl import LAST_SYNC_KEY, TogglArchive
 
@@ -542,6 +543,7 @@ def _run_entrypoint(
     targets: dict[str, float] | None = None,
     tags: list[dict] | None = None,
     tag_entries: dict[int, list[dict]] | None = None,
+    earliest: str | None = None,
 ) -> tuple[list[tuple[str, list[str]]], MagicMock]:
     """Run an entrypoint against a mocked archive and Apprise; return (sent, archive)."""
     monkeypatch.delenv("TOGGL_API_TOKEN", raising=False)
@@ -555,6 +557,7 @@ def _run_entrypoint(
     mock_archive.get_entries.side_effect = lambda pid: (entries_by_id or {}).get(pid, [])
     mock_archive.get_described_entries.side_effect = lambda since: [e for e in (described or []) if e["start"] >= since]
     mock_archive.get_last_entry_time.return_value = last_entry
+    mock_archive.get_earliest_entry_time.return_value = earliest
     mock_archive.is_on_cooldown.return_value = on_cooldown
     mock_archive.get_tags.return_value = tags or []
     mock_archive.get_tag_entries.return_value = tag_entries or {}
@@ -897,6 +900,131 @@ class TestYearAgoMonday:
         assert _year_ago_monday(date(2026, 11, 30), years=3) == date(2023, 11, 27)
 
 
+class TestRunYearAgo:
+    # Today = Monday 30 Nov 2026 → this week a year ago is 1–7 Dec 2025.
+    _TODAY = date(2026, 11, 30)
+    _RECENT_WEEKS = ["2026-11-03", "2026-11-10", "2026-11-17", "2026-11-24"]
+
+    def _run(self, monkeypatch, projects=None, entries=None, described=None, earliest="2024-01-01T09:00:00Z"):
+        return _run_entrypoint(
+            monkeypatch,
+            run_year_ago,
+            self._TODAY,
+            projects or [{"id": 1, "name": "Fitness"}],
+            entries or {},
+            described=described or [],
+            earliest=earliest,
+        )
+
+    def test_projects_against_now(self, monkeypatch):
+        projects = [
+            {"id": 1, "name": "Fitness"},
+            {"id": 2, "name": "Moving house", "active": False},
+            {"id": 3, "name": "Work"},
+        ]
+        entries = {
+            1: [_entry("2025-12-02T10:00:00Z", 7200), *[_entry(f"{d}T10:00:00Z", 3600) for d in self._RECENT_WEEKS]],
+            2: [_entry("2025-12-03T10:00:00Z", 34200)],
+            3: [_entry(f"{d}T10:00:00Z", 3600) for d in self._RECENT_WEEKS],
+        }
+
+        sent, archive = self._run(monkeypatch, projects, entries)
+
+        assert sent == [
+            (
+                "This week a year ago",
+                ["1–7 Dec 2025:", "• Moving house: 9.5 h (now none)", "• Fitness: 2.0 h (now 1.0 h/wk)"],
+            )
+        ]
+        archive.get_projects.assert_called_with(include_archived=True)
+
+    def test_activities_with_marks(self, monkeypatch):
+        described = [
+            # A routine then, last tracked in March: since dropped.
+            *[_d("Spanish", f"{d}T18:00:00Z", 1800) for d in ["2025-11-04", "2025-11-11", "2025-11-18", "2025-11-25"]],
+            _d("Spanish", "2025-12-02T18:00:00Z", 1800),
+            _d("Spanish", "2025-12-04T18:00:00Z", 3600),
+            _d("Spanish", "2026-03-14T18:00:00Z", 1800),
+            # First tracked that week, and kept up for 4 weeks: first time.
+            *[
+                _d("Bouldering", f"{d}T19:00:00Z", 4500)
+                for d in ["2025-12-02", "2025-12-09", "2025-12-16", "2025-12-23"]
+            ],
+            # A one-off: no mark.
+            _d("Dentist", "2025-12-03T09:00:00Z", 2700),
+            # Ignored.
+            _d("Break", "2025-12-03T12:00:00Z", 9000),
+        ]
+        monkeypatch.setenv("TOGGL_IGNORED_DESCRIPTIONS", '["Break"]')
+
+        sent, _ = self._run(monkeypatch, entries={1: [_entry("2025-12-02T10:00:00Z", 3600)]}, described=described)
+
+        assert sent[0][1][2:] == [
+            "Activities:",
+            "• Spanish: 2× · 1h 30m · since dropped, last 14 Mar",
+            "• Bouldering: 1× · 1h 15m · first time",
+            "• Dentist: 1× · 45m",
+        ]
+
+    def test_no_first_time_near_the_archive_start(self, monkeypatch):
+        described = [
+            _d("Bouldering", f"{d}T19:00:00Z", 5400) for d in ["2025-12-02", "2025-12-09", "2025-12-16", "2025-12-23"]
+        ]
+
+        sent, _ = self._run(
+            monkeypatch,
+            entries={1: [_entry("2025-12-02T19:00:00Z", 5400)]},
+            described=described,
+            earliest="2025-11-01T09:00:00Z",
+        )
+
+        assert sent[0][1][-1] == "• Bouldering: 1× · 1h 30m"
+
+    def test_top_activities_keep_marked_ones(self, monkeypatch):
+        described = [_d(f"Task {i}", "2025-12-02T09:00:00Z", (20 - i) * 600) for i in range(10)]
+        described += [
+            _d("Bouldering", f"{d}T19:00:00Z", 300) for d in ["2025-12-02", "2025-12-09", "2025-12-16", "2025-12-23"]
+        ]
+
+        sent, _ = self._run(monkeypatch, entries={1: [_entry("2025-12-02T09:00:00Z", 3600)]}, described=described)
+
+        activities = sent[0][1][sent[0][1].index("Activities:") + 1 :]
+        assert [line.split(":")[0] for line in activities] == [*[f"• Task {i}" for i in range(8)], "• Bouldering"]
+        assert activities[-1] == "• Bouldering: 1× · 5m · first time"
+
+    def test_several_years_skip_empty_ones(self, monkeypatch):
+        entries = {1: [_entry("2025-12-02T10:00:00Z", 3600), _entry("2023-11-28T10:00:00Z", 7200)]}
+
+        sent, _ = self._run(monkeypatch, entries=entries, earliest="2023-01-01T09:00:00Z")
+
+        assert sent == [
+            (
+                "This week in past years",
+                [
+                    "1–7 Dec 2025:",
+                    "• Fitness: 1.0 h (now none)",
+                    "",
+                    "27 Nov – 3 Dec 2023:",
+                    "• Fitness: 2.0 h (now none)",
+                ],
+            )
+        ]
+
+    def test_only_an_older_year(self, monkeypatch):
+        sent, _ = self._run(monkeypatch, entries={1: [_entry("2024-12-03T10:00:00Z", 3600)]})
+
+        assert sent[0][0] == "This week in past years"
+        assert sent[0][1][0] == "2–8 Dec 2024:"
+
+    def test_nothing_then(self, monkeypatch):
+        sent, _ = self._run(monkeypatch, entries={1: [_entry("2025-06-03T10:00:00Z", 3600)]})
+        assert sent == []
+
+    def test_empty_archive(self, monkeypatch):
+        sent, _ = self._run(monkeypatch, earliest=None)
+        assert sent == []
+
+
 class TestEntrypointDispatch:
     @pytest.mark.parametrize("argv", [[], ["--midweek"], ["--digest", "--monthly"]])
     def test_rejects_missing_or_unknown_flags(self, argv):
@@ -908,3 +1036,6 @@ class TestEntrypointDispatch:
         )
         assert result.returncode != 0
         assert "usage: toggl-alerts" in result.stderr
+
+    def test_year_ago_flag(self):
+        assert alerts._ENTRYPOINTS["--year-ago"] is run_year_ago
