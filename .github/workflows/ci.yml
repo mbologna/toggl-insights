@@ -22,7 +22,7 @@ jobs:
   # ruff, the tests with the coverage gate (fail_under in pyproject.toml)
   # and pip-audit on the locked runtime dependencies.
   python:
-    uses: mbologna/.github/.github/workflows/python-ci.yml@a4be3f9f43e28b86a2257af92550de1b7a855ea7 # main
+    uses: mbologna/.github/.github/workflows/python-ci.yml@65b1ed60a5cf11560ab703a0d2416f5b09ebb125 # main
     with:
       python_version: "3.15"
       enable_codecov: false
@@ -37,7 +37,7 @@ jobs:
       id-token: write
       attestations: write
       security-events: write
-    uses: mbologna/.github/.github/workflows/docker-ci.yml@a4be3f9f43e28b86a2257af92550de1b7a855ea7 # main
+    uses: mbologna/.github/.github/workflows/docker-ci.yml@65b1ed60a5cf11560ab703a0d2416f5b09ebb125 # main
     with:
       image_name: toggl-insights
       # Only release tags publish the image (auto-release dispatches
@@ -59,7 +59,7 @@ jobs:
     permissions:
       contents: write
       actions: write
-    uses: mbologna/.github/.github/workflows/auto-release.yml@a4be3f9f43e28b86a2257af92550de1b7a855ea7 # main
+    uses: mbologna/.github/.github/workflows/auto-release.yml@65b1ed60a5cf11560ab703a0d2416f5b09ebb125 # main
     with:
       strategy: conventional
       image: ghcr.io/mbologna/toggl-insights
