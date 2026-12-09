@@ -13,3 +13,5 @@ coverage.xml
 dist
 docs
 scripts
+# except the Chart.js fetch, which the build stage runs
+!scripts/fetch_chartjs.py

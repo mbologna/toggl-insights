@@ -115,6 +115,7 @@ See `.env.template` for a copy-pasteable starting point.
 ```bash
 uv sync
 cp .env.template .env   # fill in TOGGL_API_TOKEN / TOGGL_WORKSPACE_ID
+uv run python scripts/fetch_chartjs.py   # once: the charts' Chart.js, which the app serves
 uv run uvicorn toggl_insights.main:app --reload
 ```
 
@@ -125,7 +126,8 @@ below) and the dashboard serves whatever's already archived.
 
 To try the dashboard without a Toggl account, `uv run python scripts/demo.py`
 serves it on http://localhost:8000 from three years of made-up entries (no
-network calls); that's what the screenshot above shows.
+network calls, once `scripts/fetch_chartjs.py` has run); that's what the
+screenshot above shows.
 
 Run an alert entrypoint manually — these read whatever's already in
 `TOGGL_DB_PATH`, so the dashboard needs to have been running (and synced at

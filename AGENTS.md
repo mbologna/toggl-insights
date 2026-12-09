@@ -12,6 +12,7 @@ src/toggl_insights/toggl.py    # Reports API client and the SQLite archive
 src/toggl_insights/templates/  # the dashboard page (package data)
 tests/                         # pytest; keep I/O out of the logic so it tests without mocks
 scripts/demo.py                # the dashboard on generated data, no Toggl account needed
+scripts/fetch_chartjs.py       # pins Chart.js (npm, integrity-checked) and puts it in the package
 Dockerfile                     # two stages: uv sync --locked into /opt/venv, then a pip-less runtime
 ```
 
