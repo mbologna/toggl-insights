@@ -44,6 +44,8 @@ logger = logging.getLogger(__name__)
 load_dotenv()
 
 _DASHBOARD_HTML = os.path.join(os.path.dirname(__file__), "templates", "dashboard.html")
+# Put there by scripts/fetch_chartjs.py (the Dockerfile runs it), not kept in git.
+_CHARTJS = os.path.join(os.path.dirname(__file__), "static", "chart.umd.min.js")
 _DB_PATH = os.environ.get("TOGGL_DB_PATH", "/data/toggl.db")
 # How far back the first full-history check reaches. The Reports API has
 # no lower-bound floor (unlike /me/time_entries' ~90-day cap, confirmed
@@ -604,6 +606,13 @@ def api_export(
 @app.get("/", response_class=FileResponse)
 def dashboard() -> FileResponse:
     return FileResponse(_DASHBOARD_HTML, media_type="text/html")
+
+
+@app.get("/static/chart.umd.min.js", response_class=FileResponse)
+def chartjs() -> FileResponse:
+    if not os.path.exists(_CHARTJS):
+        raise HTTPException(status_code=404, detail="Chart.js missing: run scripts/fetch_chartjs.py")
+    return FileResponse(_CHARTJS, media_type="text/javascript")
 
 
 def serve() -> None:

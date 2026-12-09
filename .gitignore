@@ -7,3 +7,5 @@ __pycache__/
 .coverage
 coverage.xml
 dist/
+# scripts/fetch_chartjs.py writes it; the pin lives in that script
+src/toggl_insights/static/

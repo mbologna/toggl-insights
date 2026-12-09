@@ -673,6 +673,19 @@ class TestDashboard:
         assert resp.headers["content-type"].startswith("text/html")
         assert "Toggl Insights" in resp.text
 
+    def test_serves_chartjs(self, client, tmp_path, monkeypatch):
+        chartjs = tmp_path / "chart.umd.min.js"
+        chartjs.write_text("/*! Chart.js */")
+        monkeypatch.setattr(main, "_CHARTJS", str(chartjs))
+        resp = client.get("/static/chart.umd.min.js")
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith("text/javascript")
+        assert resp.text == "/*! Chart.js */"
+
+    def test_chartjs_missing_is_404(self, client, tmp_path, monkeypatch):
+        monkeypatch.setattr(main, "_CHARTJS", str(tmp_path / "absent.js"))
+        assert client.get("/static/chart.umd.min.js").status_code == 404
+
 
 class TestServe:
     @pytest.mark.parametrize(("env", "port"), [({}, 8080), ({"PORT": "9090"}, 9090)])

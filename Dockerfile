@@ -19,7 +19,11 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-editable --no-install-project
 COPY README.md LICENSE ./
 COPY src/ src/
-RUN uv sync --locked --no-dev --no-editable
+# Chart.js for the dashboard, from npm, checked against the pinned integrity
+# hash, into the package before it is built.
+COPY scripts/fetch_chartjs.py scripts/
+RUN python3 scripts/fetch_chartjs.py \
+    && uv sync --locked --no-dev --no-editable
 
 FROM python:3.15.2-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 # The CI pipeline adds org.opencontainers.image.source and .revision, and
