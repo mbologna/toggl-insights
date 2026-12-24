@@ -544,12 +544,12 @@ class TestApiSessions:
 
 class TestApiSessionsTypical:
     @staticmethod
-    def _entry(entry_id: int, description: str, day: date, duration: int, hour: int = 13) -> dict:
+    def _entry(entry_id: int, description: str, day: date, duration: int, hour: int = 13, minute: int = 0) -> dict:
         return {
             "id": entry_id,
             "project_id": 1,
             "description": description,
-            "start": f"{day.isoformat()}T{hour:02d}:00:00+02:00",
+            "start": f"{day.isoformat()}T{hour:02d}:{minute:02d}:00+02:00",
             "stop": "x",
             "duration": duration,
         }
@@ -622,6 +622,71 @@ class TestApiSessionsTypical:
         assert resp.status_code == 200
         assert resp.json()["minutes"] == 130
         assert client.get("/api/sessions/typical", params={"description": "gym", "mode": "both"}).status_code == 422
+
+    def test_visit_runs_from_arriving_to_leaving(self, tmp_path):
+        archive = TogglArchive(str(tmp_path / "toggl.db"))
+        today = date(2026, 12, 24)
+        day1, day2, day3, day4 = (date(2026, 12, d) for d in (16, 14, 7, 23))
+        archive.upsert(
+            [
+                # a full visit: driving 12:36-12:45, preparation, workout, preparation 15:05-15:23, driving 15:23
+                self._entry(1, "🚗 Driving", day1, 540, hour=12, minute=36),
+                self._entry(2, "⏳ Gym preparation", day1, 420, hour=12, minute=45),
+                self._entry(3, "🏋️ Traditional Strength Training", day1, 4740, hour=12, minute=57),
+                self._entry(4, "⏳ Gym preparation", day1, 1080, hour=15, minute=5),
+                self._entry(5, "🚗 Driving", day1, 600, hour=15, minute=23),
+                # the first preparation wasn't tracked: the visit still starts when driving stops (13:05)
+                self._entry(6, "🚗 Driving", day2, 360, hour=12, minute=59),
+                self._entry(7, "⏳ Gym preparation", day2, 1260, hour=15, minute=14),
+                self._entry(8, "🚗 Driving", day2, 720, hour=15, minute=36),
+                # no drive soon after: the next one, hours later, is another trip, so the day is left out
+                self._entry(9, "🚗 Driving", day3, 480, hour=16, minute=39),
+                self._entry(10, "⏳ Gym preparation", day3, 1560, hour=18, minute=46),
+                self._entry(11, "🚗 Driving", day3, 600, hour=23, minute=29),
+                # the earlier drive of the day doesn't count: arriving is the last drive before
+                self._entry(12, "🚗 Driving", day4, 480, hour=13, minute=21),
+                self._entry(13, "🚗 Driving", day4, 360, hour=14, minute=48),
+                self._entry(14, "⏳ Gym preparation", day4, 960, hour=17, minute=20),
+                self._entry(15, "🚗 Driving", day4, 1080, hour=17, minute=37),
+            ]
+        )
+
+        data = main._build_typical_session(archive, "gym preparation", 4, today, mode="visit", edge="driving")
+
+        assert data["mode"] == "visit"
+        assert data["edges"] == ["🚗 Driving"]
+        assert data["visits"] == 3
+        assert data["max_secs"] == 163 * 60  # 14:54 to 17:37
+        assert data["min_secs"] == 151 * 60  # 13:05 to 15:36
+        assert data["median_secs"] == 158 * 60  # 12:45 to 15:23
+
+    def test_visit_errors(self, tmp_path):
+        archive = TogglArchive(str(tmp_path / "toggl.db"))
+        today = date(2026, 12, 24)
+        archive.upsert([self._entry(1, "⏳ Gym preparation", date(2026, 12, 21), 600)])
+        for edge, status in ((None, 422), ("driving", 404)):
+            with pytest.raises(main.HTTPException) as exc:
+                main._build_typical_session(archive, "gym preparation", 4, today, mode="visit", edge=edge)
+            assert exc.value.status_code == status
+        archive.upsert([self._entry(2, "🚗 Driving", date(2026, 12, 20), 600)])
+        with pytest.raises(main.HTTPException) as exc:  # a drive, but not on a gym day
+            main._build_typical_session(archive, "gym preparation", 4, today, mode="visit", edge="driving")
+        assert exc.value.status_code == 404
+
+    def test_visit_mode_over_http(self, client):
+        yesterday = date.today() - timedelta(days=1)
+        TogglArchive(main._DB_PATH).upsert(
+            [
+                self._entry(1, "Driving", yesterday, 600, hour=9),
+                self._entry(2, "Gym preparation", yesterday, 600, hour=10),
+                self._entry(3, "Driving", yesterday, 600, hour=10, minute=20),
+            ]
+        )
+        params = {"description": "gym preparation", "mode": "visit", "edge": "driving"}
+        resp = client.get("/api/sessions/typical", params=params)
+        assert resp.status_code == 200
+        assert resp.json()["minutes"] == 70  # 09:10 to 10:20
+        assert client.get("/api/sessions/typical", params={**params, "edge": ""}).status_code == 422
 
     def test_window_start_is_inclusive(self, tmp_path):
         archive = TogglArchive(str(tmp_path / "toggl.db"))

@@ -164,7 +164,13 @@ titles that only contain the query. Same-day entries are summed into one visit, 
 restarted by mistake counts once. With `mode=span` a visit instead runs from the
 day's first matching entry to start to its last one to stop, gaps included: for a
 stay tracked only at its edges, like gym preparation before and after a workout
-whose own entry has another title (`?description=gym+preparation&mode=span`). Today is excluded, because it is usually
+whose own entry has another title (`?description=gym+preparation&mode=span`). With
+`mode=visit&edge=driving` a visit runs from the `edge` entry before the day's first
+matching entry (arriving: its stop) to the first one after the last (leaving: its
+start, within 30 minutes of the last entry's stop), so the time from parking to
+driving off counts even when the first or last matching entry wasn't tracked
+(`?description=gym+preparation&mode=visit&edge=driving`); days without an edge on
+both sides are left out, and the response lists the matched `edges`. Today is excluded, because it is usually
 still in progress. `minutes` is the median visit over the last `weeks` (1–52,
 default 4). The median is used because one short or forgotten-timer day barely
 moves it. The response also carries the visit count and the mean, min and max.
