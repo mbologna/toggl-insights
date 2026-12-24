@@ -32,6 +32,7 @@ from toggl_insights.toggl import (
     recurring_descriptions,
     row_of,
     session_stats,
+    visit_edge_stats,
     visit_span_stats,
     visit_stats,
 )
@@ -489,20 +490,29 @@ def api_sessions() -> dict:
 
 
 def _build_typical_session(
-    archive: TogglArchive, query: str, weeks: int, today: date, mode: Literal["sum", "span"] = "sum"
+    archive: TogglArchive,
+    query: str,
+    weeks: int,
+    today: date,
+    mode: Literal["sum", "span", "visit"] = "sum",
+    edge: str | None = None,
 ) -> dict:
     """Typical length of one description's visits over the last `weeks` full weeks.
 
     A visit is one local day. `mode="sum"` adds up that day's entries (a timer
     split by mistake still counts once); `mode="span"` measures from the first
-    entry's start to the last one's stop, for a stay tracked only at its edges.
+    entry's start to the last one's stop, for a stay tracked only at its edges;
+    `mode="visit"` runs from the `edge` entry before (arriving) to the one after
+    (leaving), like the drives around a gym visit (visit_edge_stats).
 
     `query` is matched by match_descriptions (case, emoji and punctuation
     ignored), so callers that can't easily send emoji (an iOS Shortcut) can pass
     the title's words. Today is left out: it is usually still in progress. Raises
     404 when nothing matches and 409 when the query matches more than one
-    description.
+    description, and 422 for mode="visit" without an edge.
     """
+    if mode == "visit" and not edge:
+        raise HTTPException(status_code=422, detail='mode "visit" needs an edge, like edge=driving')
     since = today - timedelta(weeks=weeks)
     entries = [e for e in archive.get_described_entries(since=since.isoformat()) if since <= entry_day(e) < today]
     matches = match_descriptions(query, (e["description"] for e in entries))
@@ -515,10 +525,21 @@ def _build_typical_session(
 
     (description,) = matches
     matching = [e for e in entries if e["description"] == description]
-    stats = visit_span_stats(matching) if mode == "span" else visit_stats(matching)
+    extra = {}
+    if mode == "visit":
+        edges = match_descriptions(edge or "", (e["description"] for e in entries))
+        if not edges:
+            raise HTTPException(status_code=404, detail=f"no entries matching edge {edge!r} in the last {weeks} weeks")
+        stats = visit_edge_stats(matching, [e for e in entries if e["description"] in edges])
+        if not stats["count"]:
+            raise HTTPException(status_code=404, detail=f"no {description!r} day with {edge!r} on both sides")
+        extra = {"edges": edges}
+    else:
+        stats = visit_span_stats(matching) if mode == "span" else visit_stats(matching)
     return {
         "description": description,
         "mode": mode,
+        **extra,
         "weeks": weeks,
         "since": since.isoformat(),
         "until": (today - timedelta(days=1)).isoformat(),
@@ -535,9 +556,10 @@ def _build_typical_session(
 def api_sessions_typical(
     description: Annotated[str, Query(min_length=1)],
     weeks: Annotated[int, Query(ge=1, le=52)] = 4,
-    mode: Literal["sum", "span"] = "sum",
+    mode: Literal["sum", "span", "visit"] = "sum",
+    edge: Annotated[str | None, Query(min_length=1)] = None,
 ) -> dict:
-    return _build_typical_session(TogglArchive(_DB_PATH), description, weeks, local_today(), mode)
+    return _build_typical_session(TogglArchive(_DB_PATH), description, weeks, local_today(), mode, edge)
 
 
 def _build_export(archive: TogglArchive, include_deleted: bool) -> dict:

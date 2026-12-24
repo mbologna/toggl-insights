@@ -993,6 +993,43 @@ def visit_span_stats(entries: list[dict]) -> dict:
     return session_stats([{"duration": int((last - first).total_seconds())} for first, last in spans.values()])
 
 
+# How soon after a visit's last entry the leaving edge must start: a drive hours later is another trip.
+VISIT_EDGE_GAP = timedelta(minutes=30)
+
+
+def visit_edge_stats(entries: list[dict], edges: list[dict], gap: timedelta = VISIT_EDGE_GAP) -> dict:
+    """session_stats over visits bounded by other entries: on each local day with
+    the given entries, a visit runs from the stop of the last `edges` entry that
+    started before the first of them (arriving) to the start of the first `edges`
+    entry after the last of them (leaving). For the gym, the edges are the drives:
+    the visit runs from parking to driving off, the final shower included, and it
+    still counts in full when the first or last entry was not tracked. The leaving
+    edge must start within `gap` of the last entry's stop; days without both
+    edges are left out."""
+    days: dict[date, tuple[datetime, datetime, datetime]] = {}
+    for entry in entries:
+        if entry.get("duration", 0) <= 0:
+            continue
+        start = parse_iso(entry["start"])
+        stop = start + timedelta(seconds=entry["duration"])
+        day = entry_day(entry)
+        first, last_start, last_stop = days.get(day, (start, start, stop))
+        days[day] = (min(first, start), max(last_start, start), max(last_stop, stop))
+    trips: dict[date, list[tuple[datetime, datetime]]] = {}
+    for edge in edges:
+        if edge.get("duration", 0) > 0:
+            start = parse_iso(edge["start"])
+            trips.setdefault(entry_day(edge), []).append((start, start + timedelta(seconds=edge["duration"])))
+    visits = []
+    for day, (first, last_start, last_stop) in days.items():
+        day_trips = sorted(trips.get(day, []))
+        arrived = [stop for start, stop in day_trips if start < first]
+        leaving = [start for start, _ in day_trips if last_start < start <= last_stop + gap]
+        if arrived and leaving and leaving[0] > arrived[-1]:
+            visits.append({"duration": int((leaving[0] - arrived[-1]).total_seconds())})
+    return session_stats(visits)
+
+
 def format_duration(seconds: int) -> str:
     """Format seconds as "1h 05m" (or "45m" under an hour)."""
     hours, minutes = divmod(round(seconds / 60), 60)
