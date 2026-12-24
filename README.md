@@ -170,7 +170,10 @@ matching entry (arriving: its stop) to the first one after the last (leaving: it
 start, within 30 minutes of the last entry's stop), so the time from parking to
 driving off counts even when the first or last matching entry wasn't tracked
 (`?description=gym+preparation&mode=visit&edge=driving`); days without an edge on
-both sides are left out, and the response lists the matched `edges`. Today is excluded, because it is usually
+both sides are left out, and the response lists the matched `edges`. It also
+gives `final_minutes`, the median length of each visit's last matching entry (for
+the gym, the shower and changing before leaving), with `final_min_secs` and
+`final_max_secs`. Today is excluded, because it is usually
 still in progress. `minutes` is the median visit over the last `weeks` (1–52,
 default 4). The median is used because one short or forgotten-timer day barely
 moves it. The response also carries the visit count and the mean, min and max.

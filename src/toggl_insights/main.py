@@ -533,7 +533,15 @@ def _build_typical_session(
         stats = visit_edge_stats(matching, [e for e in entries if e["description"] in edges])
         if not stats["count"]:
             raise HTTPException(status_code=404, detail=f"no {description!r} day with {edge!r} on both sides")
-        extra = {"edges": edges}
+        final = stats["final"]
+        extra = {
+            "edges": edges,
+            # the last matching entry of each visit (the gym: shower and changing), median and range
+            "final_minutes": round(final["median_secs"] / 60),
+            "final_median_secs": final["median_secs"],
+            "final_min_secs": final["min_secs"],
+            "final_max_secs": final["max_secs"],
+        }
     else:
         stats = visit_span_stats(matching) if mode == "span" else visit_stats(matching)
     return {

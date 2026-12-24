@@ -659,6 +659,9 @@ class TestApiSessionsTypical:
         assert data["max_secs"] == 163 * 60  # 14:54 to 17:37
         assert data["min_secs"] == 151 * 60  # 13:05 to 15:36
         assert data["median_secs"] == 158 * 60  # 12:45 to 15:23
+        # the last preparation of each counted visit: 18, 21 and 16 minutes
+        assert data["final_minutes"] == 18
+        assert (data["final_min_secs"], data["final_max_secs"]) == (960, 1260)
 
     def test_visit_errors(self, tmp_path):
         archive = TogglArchive(str(tmp_path / "toggl.db"))
