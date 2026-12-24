@@ -1005,8 +1005,10 @@ def visit_edge_stats(entries: list[dict], edges: list[dict], gap: timedelta = VI
     the visit runs from parking to driving off, the final shower included, and it
     still counts in full when the first or last entry was not tracked. The leaving
     edge must start within `gap` of the last entry's stop; days without both
-    edges are left out."""
+    edges are left out. "final" holds the same stats for the last given entry of
+    each counted visit (the gym: the shower and changing before leaving)."""
     days: dict[date, tuple[datetime, datetime, datetime]] = {}
+    finals: dict[date, tuple[datetime, int]] = {}
     for entry in entries:
         if entry.get("duration", 0) <= 0:
             continue
@@ -1015,19 +1017,22 @@ def visit_edge_stats(entries: list[dict], edges: list[dict], gap: timedelta = VI
         day = entry_day(entry)
         first, last_start, last_stop = days.get(day, (start, start, stop))
         days[day] = (min(first, start), max(last_start, start), max(last_stop, stop))
+        if day not in finals or start >= finals[day][0]:
+            finals[day] = (start, entry["duration"])
     trips: dict[date, list[tuple[datetime, datetime]]] = {}
     for edge in edges:
         if edge.get("duration", 0) > 0:
             start = parse_iso(edge["start"])
             trips.setdefault(entry_day(edge), []).append((start, start + timedelta(seconds=edge["duration"])))
-    visits = []
+    visits, final = [], []
     for day, (first, last_start, last_stop) in days.items():
         day_trips = sorted(trips.get(day, []))
         arrived = [stop for start, stop in day_trips if start < first]
         leaving = [start for start, _ in day_trips if last_start < start <= last_stop + gap]
         if arrived and leaving and leaving[0] > arrived[-1]:
             visits.append({"duration": int((leaving[0] - arrived[-1]).total_seconds())})
-    return session_stats(visits)
+            final.append({"duration": finals[day][1]})
+    return {**session_stats(visits), "final": session_stats(final)}
 
 
 def format_duration(seconds: int) -> str:
