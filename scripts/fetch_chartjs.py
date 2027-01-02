@@ -18,8 +18,8 @@ import urllib.request
 from pathlib import Path
 
 # renovate: datasource=npm depName=chart.js
-CHARTJS_VERSION = "4.6.3"
-CHARTJS_INTEGRITY = "sha512-KbF9XJ3USE/eqhh5yNJh5fNIu/yDtVabYaNk2SueG86wpmN4XPAp+EAiOsTMQWdvnhUEDfvqd3RJuM37cWEKXg=="
+CHARTJS_VERSION = "4.6.4"
+CHARTJS_INTEGRITY = "sha512-gY/VvLgTTN1lLn3CPDjkaNp3SGj8rYbE0mQy3DAGJO4Gi8wyRz3045j8srUntjZpJCwErHBJ/bww1X9OGnZdAQ=="
 
 MEMBER = "package/dist/chart.umd.min.js"
 TARGET = Path(__file__).resolve().parent.parent / "src" / "toggl_insights" / "static" / "chart.umd.min.js"
