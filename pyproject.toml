@@ -30,7 +30,7 @@ toggl-alerts = "toggl_insights.alerts:main"
 toggl-cleanup = "toggl_insights.cleanup:main"
 
 [build-system]
-requires = ["uv_build>=0.13,<0.14"]
+requires = ["uv_build>=0.14,<0.15"]
 build-backend = "uv_build"
 
 [dependency-groups]
